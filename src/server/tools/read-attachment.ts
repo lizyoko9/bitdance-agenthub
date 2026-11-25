@@ -5,16 +5,21 @@ import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
 
 import { db, schema } from '@/db/client'
-import { getAttachmentAbsolutePath } from '@/server/attachment-service'
+import type { AttachmentRow } from '@/db/schema'
+import { MAX_FILE_SIZE, getAttachmentAbsolutePath } from '@/server/attachment-service'
+import { getWorkspaceForConversation } from '@/server/fs-service'
 
+import { createTextPage, readScopedFile, textPageParameter, textPageSchema, type TextPageRequest } from './text-page'
 import type { ToolDef } from './types'
 
 const ArgsSchema = z.object({
   attachmentId: z.string().min(1),
+  page: textPageSchema.optional(),
 })
 
 // 文本类附件直接读 utf-8；超过这个上限会截断（防 prompt 爆炸）
 const MAX_TEXT_CHARS = 50_000
+const PDF_HEADER = Buffer.from('%PDF-')
 
 const TEXT_MIME_PREFIXES = ['text/']
 const TEXT_MIME_FULL = new Set([
@@ -41,7 +46,7 @@ function isTextLike(mime: string): boolean {
 export const readAttachmentTool: ToolDef = {
   name: 'read_attachment',
   description:
-    "Read the contents of a user-uploaded attachment (id starts with 'att_'). Use this when the user prompt mentions [图片附件: ...] or [文件附件: ...]. Returns plain text for text-like files (txt/md/json/csv/etc) and extractable PDF text. For images and unsupported binary formats only metadata is returned. Do NOT use this for ids starting with 'art_' — that's for read_artifact.",
+    "Read a user-uploaded attachment (id starts with 'att_'). Text files and extractable PDF text support optional UTF-8 pages of at most 16 KiB. To continue with the same attachmentId, use nextOffsetBytes as offsetBytes and sha256 as expectedSha256. A null nextOffsetBytes marks the end. Images and other binary formats return metadata. Use read_artifact for 'art_' ids.",
   parameters: {
     type: 'object',
     required: ['attachmentId'],
@@ -50,6 +55,7 @@ export const readAttachmentTool: ToolDef = {
         type: 'string',
         description: 'Attachment id, format att_xxx (NOT an artifact id)',
       },
+      page: textPageParameter,
     },
   },
   async handler(args, ctx) {
@@ -58,7 +64,9 @@ export const readAttachmentTool: ToolDef = {
       return { ok: false, error: `Invalid args: ${parsed.error.message}` }
     }
 
-    const attachmentId = parsed.data.attachmentId
+    const { attachmentId, page } = parsed.data
+    const signal = ctx.abortSignal
+    if (signal.aborted) return { ok: false, error: 'Attachment read cancelled' }
 
     // 防误用：如果传入的明显是 artifact id，给出更友好的提示
     if (attachmentId.startsWith('art_')) {
@@ -74,16 +82,12 @@ export const readAttachmentTool: ToolDef = {
         eq(schema.attachments.conversationId, ctx.conversationId),
       ),
     })
+    if (signal.aborted) return { ok: false, error: 'Attachment read cancelled' }
     if (!row) {
       return {
         ok: false,
         error: `Attachment not found in this conversation: ${attachmentId}`,
       }
-    }
-
-    const absPath = await getAttachmentAbsolutePath(attachmentId)
-    if (!absPath) {
-      return { ok: false, error: 'Attachment file missing on disk' }
     }
 
     const meta = {
@@ -94,33 +98,45 @@ export const readAttachmentTool: ToolDef = {
       kind: row.kind,
     }
 
-    if (isPdfLike(row.mimeType, row.fileName, absPath)) {
-      if (ctx.abortSignal.aborted) {
-        return { ok: false, error: 'PDF extraction aborted' }
-      }
+    if (page || ctx.textPagingEnabled === true) {
       try {
-        const extracted = await extractPdfText(absPath)
-        if (ctx.abortSignal.aborted) {
-          return { ok: false, error: 'PDF extraction aborted' }
-        }
-        return { ok: true, value: { ...meta, ...extracted } }
+        const workspace = await getWorkspaceForConversation(ctx.conversationId)
+        signal.throwIfAborted()
+        if (!workspace) return { ok: false, error: 'Workspace not found' }
+        const text = await readPagedAttachmentText(row, workspace.rootPath, page, signal)
+        signal.throwIfAborted()
+        if (text) return { ok: true, value: { ...meta, ...text } }
+        if (page) return { ok: false, error: 'Text paging is only available for text files and PDFs' }
       } catch (err) {
-        return {
-          ok: false,
-          error: `Failed to extract PDF text: ${err instanceof Error ? err.message : String(err)}`,
-        }
+        if (signal.aborted) return { ok: false, error: 'Attachment read cancelled' }
+        const error = err instanceof Error ? err.message : String(err)
+        return { ok: false, error }
       }
-    }
+    } else {
+      const absPath = await getAttachmentAbsolutePath(attachmentId)
+      if (signal.aborted) return { ok: false, error: 'Attachment read cancelled' }
+      if (!absPath) return { ok: false, error: 'Attachment file missing on disk' }
 
-    if (isTextLike(row.mimeType)) {
-      try {
-        const raw = readFileSync(absPath, 'utf8')
-        const { content, truncated } = truncateText(raw)
-        return { ok: true, value: { ...meta, content, truncated } }
-      } catch (err) {
-        return {
-          ok: false,
-          error: `Failed to read text file: ${err instanceof Error ? err.message : String(err)}`,
+      if (hasPdfMetadata(row) || hasPdfFileHeader(absPath)) {
+        try {
+          const { text, ...extracted } = await extractPdfText(readFileSync(absPath), signal)
+          return { ok: true, value: { ...meta, ...truncateText(text), ...extracted } }
+        } catch (err) {
+          const error = signal.aborted ? 'PDF extraction aborted'
+            : `Failed to extract PDF text: ${err instanceof Error ? err.message : String(err)}`
+          return { ok: false, error }
+        }
+      }
+
+      if (isTextLike(row.mimeType)) {
+        try {
+          const raw = readFileSync(absPath, 'utf8')
+          return { ok: true, value: { ...meta, ...truncateText(raw) } }
+        } catch (err) {
+          return {
+            ok: false,
+            error: `Failed to read text file: ${err instanceof Error ? err.message : String(err)}`,
+          }
         }
       }
     }
@@ -135,7 +151,7 @@ export const readAttachmentTool: ToolDef = {
       }
     }
 
-    // 其他二进制（PDF / Office / 压缩等）
+    // 其他二进制（Office / 压缩等）
     return {
       ok: true,
       value: {
@@ -146,12 +162,14 @@ export const readAttachmentTool: ToolDef = {
   },
 }
 
-function isPdfLike(mimeType: string, fileName: string, absPath: string): boolean {
-  if (mimeType === 'application/pdf') return true
-  if (path.extname(fileName).toLowerCase() === '.pdf') return true
+function hasPdfMetadata(row: AttachmentRow): boolean {
+  return row.mimeType === 'application/pdf' || path.extname(row.fileName).toLowerCase() === '.pdf'
+}
+
+function hasPdfFileHeader(absPath: string): boolean {
   const fd = openSync(absPath, 'r')
   try {
-    const header = Buffer.alloc(5)
+    const header = Buffer.alloc(PDF_HEADER.length)
     const bytesRead = readSync(fd, header, 0, header.length, 0)
     return bytesRead === header.length && header.toString('ascii') === '%PDF-'
   } catch {
@@ -159,6 +177,32 @@ function isPdfLike(mimeType: string, fileName: string, absPath: string): boolean
   } finally {
     closeSync(fd)
   }
+}
+
+async function readPagedAttachmentText(
+  row: AttachmentRow,
+  root: string,
+  request: TextPageRequest | undefined,
+  signal: AbortSignal,
+) {
+  const attachmentPath = path.resolve(root, row.filePath)
+  const declaredPdf = hasPdfMetadata(row)
+  const textLike = isTextLike(row.mimeType)
+  const prefixBytes = declaredPdf || textLike ? undefined : PDF_HEADER.length
+  const { bytes } = await readScopedFile(attachmentPath, root, MAX_FILE_SIZE, signal, prefixBytes)
+  if (declaredPdf || bytes.subarray(0, PDF_HEADER.length).equals(PDF_HEADER)) {
+    const pdfBytes = prefixBytes === undefined ? bytes
+      : (await readScopedFile(attachmentPath, root, MAX_FILE_SIZE, signal)).bytes
+    const { text, ...pdf } = await extractPdfText(pdfBytes, signal)
+    const page = createTextPage(text, request, signal)
+    return { ...pdf, ...(page ? { page } : truncateText(text)) }
+  }
+  if (textLike) {
+    const text = bytes.toString('utf8')
+    const page = createTextPage(text, request, signal)
+    return page ? { page } : truncateText(text)
+  }
+  return undefined
 }
 
 function truncateText(raw: string): { content: string; truncated: boolean } {
@@ -169,21 +213,35 @@ function truncateText(raw: string): { content: string; truncated: boolean } {
   return { content, truncated }
 }
 
-async function extractPdfText(absPath: string): Promise<{
-  content: string
-  truncated: boolean
+async function extractPdfText(bytes: Buffer, signal: AbortSignal): Promise<{
+  text: string
   pageCount: number
   note?: string
 }> {
+  signal.throwIfAborted()
   const { PDFParse } = await import('pdf-parse')
-  const parser = new PDFParse({ data: readFileSync(absPath) })
+  signal.throwIfAborted()
+  const parser = new PDFParse({ data: bytes })
+  let stopExtraction: (() => void) | undefined
+  let earlyDestroy: Promise<void> | undefined
+  const cancellation = new Promise<never>((_, reject) => {
+    stopExtraction = () => {
+      earlyDestroy = parser.destroy().catch(() => undefined)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', stopExtraction, { once: true })
+  })
+  const extracting = parser.getText().finally(async () => {
+    // Before load completes an early destroy may have no document to dispose.
+    await earlyDestroy
+    await parser.destroy().catch(() => undefined)
+  })
   try {
-    const result = await parser.getText()
+    const result = await Promise.race([extracting, cancellation])
+    signal.throwIfAborted()
     const text = result.text.trim()
-    const { content, truncated } = truncateText(text)
     return {
-      content,
-      truncated,
+      text,
       pageCount: result.total,
       ...(text
         ? {}
@@ -192,6 +250,6 @@ async function extractPdfText(absPath: string): Promise<{
           }),
     }
   } finally {
-    await parser.destroy().catch(() => undefined)
+    if (stopExtraction) signal.removeEventListener('abort', stopExtraction)
   }
 }

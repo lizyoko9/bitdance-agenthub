@@ -138,6 +138,21 @@ const DDL: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_runs_parent ON agent_runs(parent_run_id)`,
 
+  `CREATE TABLE IF NOT EXISTS custom_context_projections (
+    run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+    turn INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    state TEXT NOT NULL,
+    request_bytes INTEGER NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    body_status TEXT NOT NULL,
+    request_json TEXT,
+    provenance_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, turn)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_context_projections_created ON custom_context_projections(created_at)`,
+
   `CREATE TABLE IF NOT EXISTS delivery_validation_revisions (
     id TEXT PRIMARY KEY,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -169,6 +184,44 @@ const DDL: string[] = [
     result TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_delivery_receipts_rev ON delivery_validation_receipts(revision_id, created_at)`,
+
+  `CREATE TABLE IF NOT EXISTS skill_candidates (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    source_run_id TEXT NOT NULL,
+    source_receipt_id TEXT NOT NULL,
+    source_revision_id TEXT NOT NULL,
+    evidence_digest TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_skill_candidates_conversation ON skill_candidates(conversation_id, created_at)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uidx_skill_candidates_receipt ON skill_candidates(source_receipt_id)`,
+  `CREATE TABLE IF NOT EXISTS skill_candidate_revisions (
+    id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL REFERENCES skill_candidates(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    draft TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    skill_id TEXT,
+    published_at INTEGER,
+    retired_at INTEGER
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uidx_skill_candidate_revision ON skill_candidate_revisions(candidate_id, revision)`,
+
+  `CREATE TABLE IF NOT EXISTS stable_memory_revisions (
+    fact_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_message_id TEXT,
+    expires_at INTEGER,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uidx_stable_memory_revision ON stable_memory_revisions(fact_id, revision)`,
+  `CREATE INDEX IF NOT EXISTS idx_stable_memory_conversation ON stable_memory_revisions(conversation_id, fact_id)`,
 
   // ─── conversation_context_summaries ─────────────────────────
   `CREATE TABLE IF NOT EXISTS conversation_context_summaries (

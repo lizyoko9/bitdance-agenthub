@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 
 import OpenAI from 'openai'
+import type { ChatCompletionCreateParamsStreaming } from 'openai/resources/chat/completions'
 
 import { newMessageId } from '@/server/ids'
 import { toolRegistry } from '@/server/tools/registry'
@@ -19,6 +20,7 @@ import {
   buildArchivedBashContextResult, createCustomContextBudget, resolveCustomContextBudgetEnabled, trimCustomRunContext,
   type CustomContextArchiveResult, type CustomContextExchange,
 } from './custom-context-budget'
+import type { PreparedCustomProjection } from './custom-context-projection'
 import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './types'
 
 /**
@@ -96,6 +98,8 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       abortSignal: signal,
       ...(this.artifactPagingEnabled ? { artifactPagingEnabled: true } : {}),
       ...(archiveBashOutput ? { bashOutputArchiveEnabled: true } : {}),
+      ...(input.textPagingEnabled ? { textPagingEnabled: true } : {}),
+      ...(input.historySearchEnabled ? { historySearchEnabled: true } : {}),
     }
 
     // 构造 user message content：若 agent 声明 vision + 实际有图片，走 multimodal blocks
@@ -113,11 +117,21 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       ...(input.history ?? []),
       { role: 'user', content: userContent },
     ]
-    const context = this.contextBudgetEnabled ? {
-      budget: createCustomContextBudget(modelProvider, modelId, apiTools, this.options.requestSettings?.max_completion_tokens ?? undefined),
-      fixedMessageCount: messages.length,
-      exchanges: [] as CustomContextExchange[],
-    } : undefined
+    const budget = this.contextBudgetEnabled
+      ? createCustomContextBudget(modelProvider, modelId, apiTools, this.options.requestSettings?.max_completion_tokens ?? undefined)
+      : undefined
+    const fixedMessageCount = messages.length
+    const exchanges: CustomContextExchange[] = []
+    const recordProjection = input.recordCustomProjection
+    const omittedExchanges: string[] = []
+    const parameters: ChatCompletionCreateParamsStreaming = {
+      model: modelId,
+      messages,
+      tools: apiTools.length > 0 ? apiTools : undefined,
+      stream: true,
+      stream_options: { include_usage: true },
+      ...this.options.requestSettings,
+    }
 
     let turn = 0
     // 跨 turn 累加 token 用量；run 结束前 yield run.usage 给 AgentRunner 落库
@@ -133,9 +147,19 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     while (turn < this.maxTurns) {
       if (signal.aborted) return
       turn++
-      if (context) {
-        const { fits } = trimCustomRunContext(messages, context.fixedMessageCount, context.exchanges, context.budget)
+      if (budget) {
+        const previousExchanges = recordProjection ? exchanges.slice() : []
+        const { fits, omittedExchanges: omittedCount } = trimCustomRunContext(messages, fixedMessageCount, exchanges, budget)
+        if (omittedCount && recordProjection) {
+          const retained = new Set(exchanges)
+          for (const exchange of previousExchanges) {
+            if (exchange.messageId && !retained.has(exchange)) omittedExchanges.push(exchange.messageId)
+          }
+        }
         if (!fits) {
+          if (recordProjection) {
+            reportCustomProjection(recordProjection, 'context_budget_rejected', turn, parameters, fixedMessageCount, exchanges, omittedExchanges)
+          }
           yield baseEvent(input, {
             type: 'run.usage',
             runId: input.runId,
@@ -175,17 +199,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       const client = defaultClient ?? buildClient(modelProvider, apiKey, input.apiBaseUrl, this.options, request?.fetch)
       let stream: Awaited<ReturnType<typeof client.chat.completions.create>>
       try {
-        stream = await client.chat.completions.create(
-          {
-            model: modelId,
-            messages,
-            tools: apiTools.length > 0 ? apiTools : undefined,
-            stream: true,
-            stream_options: { include_usage: true },
-            ...this.options.requestSettings,
-          },
-          { signal },
-        )
+        if (recordProjection) {
+          reportCustomProjection(recordProjection, 'prepared', turn, parameters, fixedMessageCount, exchanges, omittedExchanges)
+        }
+        stream = await client.chat.completions.create(parameters, { signal })
       } catch (err) {
         request?.finish(signal.aborted ? 'aborted' : 'failed')
         yield baseEvent(input, { type: 'message.end', messageId })
@@ -354,7 +371,6 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         } catch {
           args = {}
         }
-
         try {
           // Consumers may execute a tool as soon as tool.call is published.
           this.options.toolPolicy?.beforeTool({
@@ -438,7 +454,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           })
         }
 
-        if (context && archiveBashOutput && tc.name === 'bash' && !isError) {
+        if (budget && archiveBashOutput && tc.name === 'bash' && !isError) {
           const archived = buildArchivedBashContextResult(value, messages.length - exchangeStart)
           if (archived) archiveResults.push(archived)
         }
@@ -448,11 +464,14 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           content: JSON.stringify(value),
         })
       }
-      context?.exchanges.push({
-        messageCount: messages.length - exchangeStart,
-        hadError: exchangeHadError,
-        ...(archiveResults.length > 0 ? { archiveResults } : {}),
-      })
+      if (budget || recordProjection) {
+        exchanges.push({
+          messageId,
+          messageCount: messages.length - exchangeStart,
+          hadError: exchangeHadError,
+          ...(archiveResults.length > 0 ? { archiveResults } : {}),
+        })
+      }
 
       if (msgUsage.inputTokens > 0 || msgUsage.outputTokens > 0) {
         yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })
@@ -467,6 +486,36 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     })
     if (signal.aborted) return
     throw new CustomAgentTerminationError('iteration_limit', turn, this.maxTurns)
+  }
+}
+
+function reportCustomProjection(
+  record: NonNullable<AdapterInput['recordCustomProjection']>,
+  state: PreparedCustomProjection['state'],
+  turn: number,
+  parameters: ChatCompletionCreateParamsStreaming,
+  fixedMessageCount: number,
+  exchanges: readonly CustomContextExchange[],
+  omittedExchangeMessageIds: readonly string[],
+): void {
+  try {
+    let start = fixedMessageCount
+    const sources: PreparedCustomProjection['exchanges'] = []
+    for (const exchange of exchanges) {
+      const calls: PreparedCustomProjection['exchanges'][number]['calls'] = []
+      const archives = new Map(exchange.archiveResults?.map((archive) => [archive.messageOffset, archive.content]))
+      for (let offset = 1; offset < exchange.messageCount; offset++) {
+        const message = parameters.messages[start + offset]
+        if (message.role === 'tool') {
+          calls.push({ id: message.tool_call_id, compacted: message.content === archives.get(offset) })
+        }
+      }
+      if (exchange.messageId) sources.push({ messageId: exchange.messageId, calls })
+      start += exchange.messageCount
+    }
+    record({ turn, state, parameters, exchanges: sources, omittedExchangeMessageIds: [...omittedExchangeMessageIds] })
+  } catch {
+    console.warn('[custom-adapter] could not record request projection')
   }
 }
 

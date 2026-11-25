@@ -6,6 +6,7 @@ import type { AgentRow, ArtifactRow, MessageRow } from '@/db/schema'
 import { estimateTokens } from '@/shared/model-registry'
 import type { DeployStatusRecord, MessagePart } from '@/shared/types'
 
+import type { CustomProjectionHistorySource } from './adapters/custom-context-projection'
 import {
   getLatestContextSummary,
   renderConversationSummaryBlock,
@@ -31,6 +32,7 @@ export interface BuildHistoryOptions {
    * pinned 永远不被截断（即便整体超 budget）。
    */
   tokenBudget?: number
+  onSource?: (source: CustomProjectionHistorySource) => void
 }
 
 const DEFAULT_MAX_TURNS = 20
@@ -114,7 +116,7 @@ export async function buildHistoryFor(
 
   // 先序列化全量，再按 token 预算从老往新丢非 pinned 项
   const items: Array<{
-    msgId: string
+    source: CustomProjectionHistorySource
     isPinned: boolean
     serialized: ChatCompletionMessageParam[]
     tokens: number
@@ -125,7 +127,7 @@ export async function buildHistoryFor(
       content: renderConversationSummaryBlock(latestSummary),
     }
     items.push({
-      msgId: latestSummary.id,
+      source: { kind: 'summary', id: latestSummary.id, messageCount: 1 },
       isPinned: true,
       serialized: [summaryMessage],
       tokens: estimateChatMessageTokens(summaryMessage),
@@ -135,7 +137,12 @@ export async function buildHistoryFor(
     const serialized = serializeMessage(msg, agentId, artifactTitles, agentNames)
     if (!serialized) continue
     const tokens = serialized.reduce((sum, m) => sum + estimateChatMessageTokens(m), 0)
-    items.push({ msgId: msg.id, isPinned: pinnedIdSet.has(msg.id), serialized, tokens })
+    items.push({
+      source: { kind: 'message', id: msg.id, messageCount: serialized.length },
+      isPinned: pinnedIdSet.has(msg.id),
+      serialized,
+      tokens,
+    })
   }
 
   if (tokenBudget !== undefined && tokenBudget >= 0) {
@@ -151,6 +158,7 @@ export async function buildHistoryFor(
   const out: ChatCompletionMessageParam[] = []
   for (const it of items) {
     if (it.tokens < 0) continue
+    options.onSource?.(it.source)
     out.push(...it.serialized)
   }
   return out

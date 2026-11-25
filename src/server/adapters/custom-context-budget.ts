@@ -40,6 +40,7 @@ export interface CustomContextArchiveResult {
 }
 
 export interface CustomContextExchange {
+  messageId?: string
   messageCount: number
   hadError: boolean
   archiveResults?: CustomContextArchiveResult[]

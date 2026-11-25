@@ -25,6 +25,7 @@ import { buildSkillContext, skillInlineBudget } from '@/shared/skill-context'
 import { agentRegistry } from './adapters/registry'
 import { CustomAgentAdapter } from './adapters/custom-agent-adapter'
 import { CustomAgentTerminationError, CustomAgentTextOnlyResponseError } from './adapters/custom-agent-limits'
+import type { CustomProjectionHistorySource } from './adapters/custom-context-projection'
 import type { AdapterAttachment, AdapterInput } from './adapters/types'
 import { getAttachmentAbsolutePath } from './attachment-service'
 import {
@@ -33,6 +34,7 @@ import {
   renderConversationSummaryBlock,
 } from './context-compaction-service'
 import { buildHistoryFor } from './conversation-context'
+import { saveCustomContextProjection } from './custom-context-projection-service'
 import {
   clearFileWrites,
   getFileWrites,
@@ -67,7 +69,9 @@ import { pendingDispatchPlans, type PlanReviewOutcome } from './pending-dispatch
 import { buildProjectFiles } from './project-artifact'
 import { getAppSettings } from './settings-service'
 import { resolveEffectiveSkills } from './skill-service'
+import { readActiveMemoryContext } from './stable-memory-service'
 import { LOAD_SKILL_TOOL_NAME } from './tools/load-skill'
+import { SEARCH_CONVERSATION_HISTORY_TOOL_NAME } from './tools/search-conversation-history'
 import {
   evaluateSelfReportedTaskResult,
   evaluateTaskResultReport,
@@ -2312,6 +2316,23 @@ async function buildAdapterInput(
     effectiveToolNames = [...toolNames, LOAD_SKILL_TOOL_NAME]
   }
 
+  const ordinaryCustom = agent.adapterName === 'custom'
+    && !args.overridePrompt && !args.parentRunId && !agent.isOrchestrator
+    && !args.overrideSystemPrompt && args.overrideToolNames === undefined && !args.requireTaskReport
+  effectiveToolNames = effectiveToolNames.filter((name) => name !== SEARCH_CONVERSATION_HISTORY_TOOL_NAME)
+  if (ordinaryCustom) effectiveToolNames.push(SEARCH_CONVERSATION_HISTORY_TOOL_NAME)
+
+  const recordProjection = ordinaryCustom && process.env.AGENTHUB_CUSTOM_CONTEXT_TRACE === 'on'
+  const historySources: CustomProjectionHistorySource[] = []
+  let stableMemory = ''
+  if (ordinaryCustom) {
+    try {
+      stableMemory = readActiveMemoryContext(args.conversationId, agent.id)
+    } catch {
+      console.warn('[agent-runner] could not load confirmed conversation memory')
+    }
+  }
+
   const apiConfig = await resolveAgentApiConfig(agent)
 
   // 跨 run 对话历史（仅 CustomAgentAdapter 消费；ClaudeCode / Codex 走 SDK session resume）。
@@ -2336,14 +2357,18 @@ async function buildAdapterInput(
     const limits = getModelLimits(agent.modelProvider, agent.modelId)
     const promptEstimate =
       estimateTokens(systemPromptWithWorkspace) + estimateTokens(prompt) + 512 /* margin */
-    const historyBudget = Math.max(0, limits.contextWindow - limits.outputReserve - promptEstimate)
+    const availableHistoryBudget = Math.max(0, limits.contextWindow - limits.outputReserve - promptEstimate)
+    if (estimateTokens(stableMemory) > availableHistoryBudget) stableMemory = ''
+    const historyBudget = Math.max(0, availableHistoryBudget - estimateTokens(stableMemory))
     history = await buildHistoryFor(agent.id, args.conversationId, {
       excludeMessageId: args.triggerMessageId,
       tokenBudget: historyBudget,
+      onSource: recordProjection ? (source) => { historySources.push(source) } : undefined,
     }).catch((err) => {
       console.warn('[agent-runner] buildHistoryFor failed; continuing without history', err)
       return []
     })
+    if (stableMemory) history.unshift({ role: 'user', content: stableMemory })
   }
 
   let effectivePrompt = prompt
@@ -2364,6 +2389,15 @@ async function buildAdapterInput(
     ...apiConfig,
     modelId: agent.modelId,
     toolNames: effectiveToolNames,
+    historySearchEnabled: ordinaryCustom,
+    textPagingEnabled: ordinaryCustom && process.env.AGENTHUB_CUSTOM_TEXT_PAGING === 'on',
+    recordCustomProjection: recordProjection ? (projection) => {
+      saveCustomContextProjection(runId, projection, {
+        triggerMessageId: args.triggerMessageId,
+        history: historySources,
+        stableMemoryIncluded: Boolean(stableMemory),
+      })
+    } : undefined,
     attachments: attachments.length > 0 ? attachments : undefined,
     history: history.length > 0 ? history : undefined,
     customConfig:

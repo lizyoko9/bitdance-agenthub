@@ -11,6 +11,8 @@ export interface ToolContext {
   runId: string
   abortSignal: AbortSignal
   artifactPagingEnabled?: boolean
+  textPagingEnabled?: boolean
+  historySearchEnabled?: boolean
   bashOutputArchiveEnabled?: boolean
 }
 

@@ -67,7 +67,7 @@ export interface CreateSkillArgs extends SkillDraftInput {
   isGlobalDefault?: boolean
 }
 
-function buildSkillRow(args: CreateSkillArgs): SkillRow {
+export function buildSkillRow(args: CreateSkillArgs): SkillRow {
   const error = validateSkillDraft(args)
   if (error) throw new Error(error)
 

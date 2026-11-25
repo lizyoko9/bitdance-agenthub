@@ -15,7 +15,7 @@ import { isPathWithin } from '@/server/workspace-utils'
  * 文件路径都走 workspace 沙箱，绝不外溢。
  */
 
-const MAX_FILE_SIZE = 20 * 1024 * 1024 // 20MB
+export const MAX_FILE_SIZE = 20 * 1024 * 1024 // 20MB
 
 export interface UploadFileArgs {
   conversationId: string

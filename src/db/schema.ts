@@ -5,8 +5,9 @@
  */
 
 import { sql } from 'drizzle-orm'
-import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 import type { DeliveryFixture, DeliveryInput, DeliveryReceiptView, DeliveryRequirement, DeliveryRunAcceptance } from '@/shared/delivery-validation'
+import type { SkillCandidateDraft } from '@/shared/skill-candidates'
 import type { ArtifactContent, ArtifactType, AdapterName, MessagePart, ModelProvider } from '@/shared/types'
 
 // ─── Agents ──────────────────────────────────────────────────
@@ -252,6 +253,23 @@ export const agentRuns = sqliteTable(
   (t) => [index('idx_runs_parent').on(t.parentRunId)],
 )
 
+export const customContextProjections = sqliteTable(
+  'custom_context_projections',
+  {
+    runId: text('run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+    turn: integer('turn').notNull(),
+    createdAt: integer('created_at').notNull(),
+    model: text('model').notNull(),
+    state: text('state', { enum: ['prepared', 'context_budget_rejected'] }).notNull(),
+    requestBytes: integer('request_bytes').notNull(),
+    requestSha256: text('request_sha256').notNull(),
+    bodyStatus: text('body_status', { enum: ['saved', 'size_limit', 'capacity'] }).notNull(),
+    requestJson: text('request_json'),
+    provenanceJson: text('provenance_json').notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.runId, t.turn] }), index('idx_context_projections_created').on(t.createdAt)],
+)
+
 export const deliveryValidationRevisions = sqliteTable(
   'delivery_validation_revisions',
   {
@@ -300,6 +318,40 @@ export const deliveryValidationReceipts = sqliteTable(
   (t) => [index('idx_delivery_receipts_rev').on(t.revisionId, t.createdAt)],
 )
 
+export const skillCandidates = sqliteTable(
+  'skill_candidates',
+  {
+    id: text('id').primaryKey(),
+    conversationId: text('conversation_id').notNull()
+      .references(() => conversations.id, { onDelete: 'cascade' }),
+    sourceRunId: text('source_run_id').notNull(),
+    sourceReceiptId: text('source_receipt_id').notNull(),
+    sourceRevisionId: text('source_revision_id').notNull(),
+    evidenceDigest: text('evidence_digest').notNull(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [
+    index('idx_skill_candidates_conversation').on(t.conversationId, t.createdAt),
+    uniqueIndex('uidx_skill_candidates_receipt').on(t.sourceReceiptId),
+  ],
+)
+
+export const skillCandidateRevisions = sqliteTable(
+  'skill_candidate_revisions',
+  {
+    id: text('id').primaryKey(),
+    candidateId: text('candidate_id').notNull()
+      .references(() => skillCandidates.id, { onDelete: 'cascade' }),
+    revision: integer('revision').notNull(),
+    draft: text('draft', { mode: 'json' }).$type<SkillCandidateDraft>().notNull(),
+    createdAt: integer('created_at').notNull(),
+    skillId: text('skill_id'),
+    publishedAt: integer('published_at'),
+    retiredAt: integer('retired_at'),
+  },
+  (t) => [uniqueIndex('uidx_skill_candidate_revision').on(t.candidateId, t.revision)],
+)
+
 /** RunUsage —— 一次 run 累计的 token 用量。token 计数字段为 0+ 整数；不返回的计数字段为 0，而不是 null。 */
 export interface RunUsage {
   inputTokens: number
@@ -315,6 +367,26 @@ export interface RunUsage {
   /** 实际使用的模型 id；不同 run 可能不同（agent 配置改过 / 第三方网关动态路由），用来归类 */
   model?: string
 }
+
+export const stableMemoryRevisions = sqliteTable(
+  'stable_memory_revisions',
+  {
+    factId: text('fact_id').notNull(),
+    revision: integer('revision').notNull(),
+    conversationId: text('conversation_id').notNull().references(() => conversations.id, { onDelete: 'cascade' }),
+    agentId: text('agent_id').references(() => agents.id, { onDelete: 'cascade' }),
+    label: text('label').notNull(),
+    content: text('content').notNull(),
+    sourceMessageId: text('source_message_id'),
+    expiresAt: integer('expires_at'),
+    state: text('state', { enum: ['active', 'retired'] }).notNull(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (t) => [
+    uniqueIndex('uidx_stable_memory_revision').on(t.factId, t.revision),
+    index('idx_stable_memory_conversation').on(t.conversationId, t.factId),
+  ],
+)
 
 // ─── Conversation context summaries ────────────────────────────────────────
 export const contextSummaries = sqliteTable(

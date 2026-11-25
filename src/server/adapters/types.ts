@@ -2,6 +2,8 @@ import type { ChatCompletionMessageParam } from 'openai/resources/chat/completio
 
 import type { AdapterName, ModelProvider, StreamEvent } from '@/shared/types'
 
+import type { PreparedCustomProjection } from './custom-context-projection'
+
 /**
  * AgentPlatformAdapter — 屏蔽不同 Agent 平台（Claude Code / Codex / Custom / Mock）
  * 的 API 差异，对上层提供统一的事件流。
@@ -56,6 +58,11 @@ export interface AdapterInput {
    * - MockAdapter：忽略
    */
   history?: ChatCompletionMessageParam[]
+
+  /** Set by the Runner for ordinary Custom runs. */
+  historySearchEnabled?: boolean
+  textPagingEnabled?: boolean
+  recordCustomProjection?: (projection: PreparedCustomProjection) => void
 
   /** 仅 CustomAgentAdapter 使用（OpenAI 兼容协议特有的模型选择） */
   customConfig?: {
