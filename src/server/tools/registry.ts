@@ -10,6 +10,7 @@ import { loadSkillTool } from './load-skill'
 import { planTasksTool } from './plan-tasks'
 import { readArtifactTool } from './read-artifact'
 import { readAttachmentTool } from './read-attachment'
+import { readBashOutputTool } from './read-bash-output'
 import { reportTaskResultTool } from './report-task-result'
 import type { ToolContext, ToolDef, ToolResult } from './types'
 import { writeArtifactTool } from './write-artifact'
@@ -74,6 +75,7 @@ function buildRegistry(): ToolRegistry {
   reg.register(fsReadTool)
   reg.register(fsWriteTool)
   reg.register(bashTool)
+  reg.register(readBashOutputTool)
   reg.register(askUserTool)
   reg.register(loadSkillTool)
   reg.register(installSkillTool)

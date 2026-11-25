@@ -16,6 +16,7 @@ import { assertPathWithinWorkspace, getEffectiveCwd } from '@/server/workspace-u
 
 import type { ToolContext, ToolDef, ToolResult } from './types'
 import { describeBashFailure } from './bash-failure'
+import { BashOutputArchiveQuotaError, createBashOutputArchive, type BashOutputArchiveReceipt } from './bash-output-archive'
 
 const ArgsSchema = z.object({
   command: z.string().min(1),
@@ -127,7 +128,7 @@ const DESCRIPTION_WINDOWS =
   'Do not leave persistent background servers running; start test servers only inside a command that cleans them up.'
 
 const EXECUTION_RESULT_DESCRIPTION =
-  'Results expose status, isError and failure alongside the observed exit code and interruption flags. Exit code 0 indicates normal completion only without timeout, abort or signal termination; any nonzero code is classified as failed execution, with its specific meaning defined by the program. A null exit code means no exit code was observed and does not confirm success. Failed results include failure.kind and failure.message. Check these fields for consistency. Output text does not override the observed execution outcome. stdout and stderr retain text from the actual pipes after shell redirection; nonempty stderr alone does not indicate failure. output keeps the merged view and tool annotations. stdoutTruncated and stderrTruncated indicate observed text omitted by the shared size cap, not whether interrupted streams reached EOF.'
+  'Results expose status, isError and failure alongside the observed exit code and interruption flags. Exit code 0 indicates normal completion only without timeout, abort or signal termination; any nonzero code is classified as failed execution, with its specific meaning defined by the program. A null exit code means no exit code was observed and does not confirm success. Failed results include failure.kind and failure.message. Check these fields for consistency. Output text does not override the observed execution outcome. stdout and stderr retain text from the actual pipes after shell redirection; nonempty stderr alone does not indicate failure. output keeps the merged view and tool annotations. stdoutTruncated and stderrTruncated indicate observed text omitted by the shared size cap, not whether interrupted streams reached EOF. If outputArchive has an archiveId, use read_bash_output to search or read the saved pipes.'
 
 /**
  * bash —— 在 workspace 内跑 shell 命令。详见 specs/07-tools.md, specs/11-platform.md。
@@ -231,12 +232,14 @@ function runShellCommand(
     let timeoutTimer: ReturnType<typeof setTimeout> | null = null
     let orphanedStdioTimer: ReturnType<typeof setTimeout> | null = null
     let child: ChildProcess
+    let archive: ReturnType<typeof createBashOutputArchive> = null
+    let outputArchive: BashOutputArchiveReceipt | undefined
 
     let buffer = ''
     let truncated = false
     const streams = {
-      stdout: { decoder: new StringDecoder('utf8'), ended: false, text: '', truncated: false },
-      stderr: { decoder: new StringDecoder('utf8'), ended: false, text: '', truncated: false },
+      stdout: { decoder: new StringDecoder('utf8'), ended: false, eof: false, text: '', truncated: false },
+      stderr: { decoder: new StringDecoder('utf8'), ended: false, eof: false, text: '', truncated: false },
     }
     type Pipe = keyof typeof streams
 
@@ -259,6 +262,7 @@ function runShellCommand(
 
     const receive = (pipe: Pipe, chunk: Buffer) => {
       if (settled || streams[pipe].ended) return
+      archive?.write(pipe, chunk)
       append(pipe, streams[pipe].decoder.write(chunk))
     }
 
@@ -266,6 +270,11 @@ function runShellCommand(
       if (settled || streams[pipe].ended) return
       streams[pipe].ended = true
       append(pipe, streams[pipe].decoder.end())
+    }
+
+    const completePipe = (pipe: Pipe) => {
+      streams[pipe].eof = true
+      endStream(pipe)
     }
 
     const cleanup = () => {
@@ -304,6 +313,21 @@ function runShellCommand(
       const truncNote = truncated ? `\n\n[TRUNCATED at ${MAX_OUTPUT_CHARS} chars]` : ''
       const failure = describeBashFailure({ exitCode, signal: closeSignal, timedOut, aborted, timeoutMs })
       const commandFailed = failure !== undefined
+      const interrupted = timedOut || aborted || orphanedStdio || closeSignal !== null || exitCode === null
+      if (!truncated && !interrupted) {
+        archive?.discard()
+        outputArchive = undefined
+      } else if (archive) {
+        try {
+          outputArchive = archive.finish(
+            { stdout: streams.stdout.eof, stderr: streams.stderr.eof },
+            interrupted,
+          )
+        } catch {
+          archive.discard()
+          outputArchive = { status: 'unavailable', reasons: ['archive_storage_failed'] }
+        }
+      }
 
       recordRunCommand(ctx.runId, {
         command: args.command,
@@ -334,6 +358,7 @@ function runShellCommand(
           isError: commandFailed,
           status: commandFailed ? 'failed' : 'completed',
           ...(failure ? { failure } : {}),
+          ...(outputArchive ? { outputArchive } : {}),
         },
       })
     }
@@ -347,6 +372,7 @@ function runShellCommand(
 
     const finishSpawnError = (err: unknown) => {
       if (settled) return
+      archive?.discard()
       const error = `Spawn failed: ${err instanceof Error ? err.message : String(err)}`
       recordRunCommand(ctx.runId, {
         command: args.command,
@@ -366,6 +392,18 @@ function runShellCommand(
       return
     }
 
+    if (ctx.bashOutputArchiveEnabled) {
+      try {
+        archive = createBashOutputArchive(ctx.conversationId)
+        if (!archive) outputArchive = { status: 'unavailable', reasons: ['archive_reservations_exhausted'] }
+      } catch (error) {
+        const reason = error instanceof BashOutputArchiveQuotaError
+          ? 'archive_storage_quota_exhausted'
+          : 'archive_storage_failed'
+        outputArchive = { status: 'unavailable', reasons: [reason] }
+      }
+    }
+
     try {
       child = spawn(shell.cmd, shell.args, {
         cwd,
@@ -381,8 +419,8 @@ function runShellCommand(
 
     child.stdout?.on('data', (chunk: Buffer) => receive('stdout', chunk))
     child.stderr?.on('data', (chunk: Buffer) => receive('stderr', chunk))
-    child.stdout?.on('end', () => endStream('stdout'))
-    child.stderr?.on('end', () => endStream('stderr'))
+    child.stdout?.on('end', () => completePipe('stdout'))
+    child.stderr?.on('end', () => completePipe('stderr'))
     child.on('error', finishSpawnError)
 
     child.on('exit', (exitCode, closeSignal) => {

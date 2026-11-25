@@ -25,6 +25,7 @@ import {
 } from './ids'
 import { pendingDispatchPlans } from './pending-dispatch-plans'
 import { IS_WINDOWS } from './platform'
+import { deleteBashOutputArchives } from './tools/bash-output-archive'
 import { isPathSafe } from './workspace-utils'
 
 // Electron 模式下 main 进程注入 AGENTHUB_DATA_DIR；web / dev 走 cwd 兜底（详见 Spec 12 §5）
@@ -294,6 +295,8 @@ export async function deleteConversation(conversationId: string): Promise<void> 
   if (deleted.length === 0) {
     throw new Error(`Conversation not found: ${conversationId}`)
   }
+
+  deleteBashOutputArchives(conversationId)
 
   // 物理删 workspace 目录（不影响 DB 事务，容错）
   if (workspace) {

@@ -53,6 +53,23 @@ const toolResponse = (finishReason: string | null = 'tool_calls') => response([
   chunk([], { prompt_tokens: 10, completion_tokens: 2 }),
 ])
 
+function exchangeResponse(calls: { id: string; command: string }[], reasoning: string) {
+  return response([
+    chunk([{ index: 0, delta: { reasoning_content: reasoning, tool_calls: calls.map((call, index) => ({
+      index, id: call.id, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: call.command }) },
+    })) }, finish_reason: 'tool_calls' }]),
+    chunk([], { prompt_tokens: 10, completion_tokens: 2 }),
+  ])
+}
+
+interface RequestMessage {
+  role: string
+  content?: string
+  tool_calls?: { id: string; function: { name: string; arguments: string } }[]
+  tool_call_id?: string
+  reasoning_content?: string
+}
+
 async function consume(adapter: CustomAgentAdapter, adapterInput = input(), signal = new AbortController().signal) {
   const events: StreamEvent[] = []
   for await (const event of adapter.stream(adapterInput, signal)) events.push(event)
@@ -66,6 +83,7 @@ describe('Custom adapter optional request policy', () => {
     vi.clearAllMocks()
     sdk.clients.length = 0
     vi.stubEnv('AGENTHUB_CUSTOM_MAX_TURNS', undefined)
+    vi.stubEnv('AGENTHUB_CUSTOM_CONTEXT_BUDGET', undefined)
     vi.stubGlobal('fetch', fetchMock)
     fetchMock.mockImplementation(async () => done())
     tools.execute.mockResolvedValue({ ok: true, value: { exitCode: 0 } })
@@ -473,5 +491,110 @@ describe('Custom adapter optional request policy', () => {
     expect(observations).toHaveLength(1)
     expect(observations[0]).toMatchObject({ status: 'aborted', usageComplete: true,
       usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 40, cacheCreationTokens: 30 } })
+  })
+
+  it.each([undefined, false, true])('keeps multi-tool exchanges, reused IDs and failure evidence coherent with contextBudgetEnabled=%s', async (contextBudgetEnabled) => {
+    const values = [
+      { output: 'OLDER_A:' + 'a'.repeat(3000), exitCode: 0 },
+      { output: 'OLDER_B:' + 'b'.repeat(3000), exitCode: 0 },
+      { output: 'PROTECTED_FAILURE:' + 'f'.repeat(6000), exitCode: 23, isError: true, status: 'failed',
+        failure: { kind: 'nonzero_exit', message: 'Command exited with nonzero exit code 23.' } },
+      { output: 'LATEST_A:' + 'c'.repeat(2000), exitCode: 0 },
+      { output: 'LATEST_B:' + 'd'.repeat(2000), exitCode: 0 },
+    ]
+    for (const value of values) tools.execute.mockResolvedValueOnce({ ok: true, value, isError: value.exitCode !== 0 })
+    fetchMock.mockResolvedValueOnce(exchangeResponse([
+      { id: 'reused-call', command: 'older-a' }, { id: 'older-sibling', command: 'older-b' },
+    ], 'OLDER_REASONING'))
+      .mockResolvedValueOnce(exchangeResponse([{ id: 'failure-call', command: 'fails' }], 'FAILURE_REASONING'))
+      .mockResolvedValueOnce(exchangeResponse([
+        { id: 'reused-call', command: 'latest-a' }, { id: 'latest-sibling', command: 'latest-b' },
+      ], 'LATEST_REASONING'))
+
+    const events = await consume(new CustomAgentAdapter({ contextBudgetEnabled }), input({
+      modelId: 'gpt-4', toolNames: ['bash'], systemPrompt: 'PROTECTED_SYSTEM', prompt: 'PROTECTED_CURRENT_USER',
+      history: [{ role: 'assistant', content: 'PROTECTED_SUPPLIED_HISTORY' }],
+    }))
+
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    expect(tools.execute).toHaveBeenCalledTimes(5)
+    const finalRequest = JSON.parse(String(fetchMock.mock.calls[3][1]?.body)) as { messages: RequestMessage[] }
+    const messages = finalRequest.messages
+    expect(messages.slice(0, 3)).toEqual([
+      { role: 'system', content: 'PROTECTED_SYSTEM' },
+      { role: 'assistant', content: 'PROTECTED_SUPPLIED_HISTORY' },
+      { role: 'user', content: 'PROTECTED_CURRENT_USER' },
+    ])
+    if (contextBudgetEnabled) {
+      expect(JSON.stringify(messages)).not.toContain('OLDER_')
+      expect(messages.map((message) => message.role)).toEqual([
+        'system', 'assistant', 'user', 'assistant', 'tool', 'assistant', 'tool', 'tool',
+      ])
+    } else {
+      expect(messages.filter((message) => message.role === 'tool')).toHaveLength(5)
+      expect(JSON.stringify(messages)).toContain('OLDER_REASONING')
+    }
+    const retained = messages.slice(-5)
+    expect(retained[0]).toMatchObject({ role: 'assistant', reasoning_content: 'FAILURE_REASONING',
+      tool_calls: [{ id: 'failure-call' }] })
+    expect(retained[1]).toEqual({ role: 'tool', tool_call_id: 'failure-call', content: JSON.stringify(values[2]) })
+    expect(retained[2]).toMatchObject({ role: 'assistant', reasoning_content: 'LATEST_REASONING', tool_calls: [
+      { id: 'reused-call', function: { arguments: JSON.stringify({ command: 'latest-a' }) } },
+      { id: 'latest-sibling', function: { arguments: JSON.stringify({ command: 'latest-b' }) } },
+    ] })
+    expect(retained.slice(3)).toEqual(values.slice(3).map((value, index) => ({
+      role: 'tool', tool_call_id: ['reused-call', 'latest-sibling'][index], content: JSON.stringify(value),
+    })))
+    const nativeResults = events.filter((event) => event.type === 'tool.result')
+    expect(nativeResults.map((event) => event.result)).toEqual(values)
+    expect(nativeResults.map((event) => event.isError)).toEqual([false, false, true, false, false])
+    expect(events.at(-1)).toMatchObject({ type: 'run.usage', usage: { inputTokens: 30, outputTokens: 6 } })
+  })
+
+  it('rejects an oversized protected prefix before SDK fetch or request-budget admission', async () => {
+    const options = createEvalRequestPolicy()
+    const beforeRequest = vi.spyOn(options.requestPolicy!, 'beforeRequest')
+    await expect(consume(new CustomAgentAdapter({ ...options, contextBudgetEnabled: true }), input({
+      modelId: 'gpt-4', systemPrompt: 'x'.repeat(20_000),
+    }))).rejects.toMatchObject({ code: 'context_budget_exhausted', message: expect.stringMatching(/^context_budget_exhausted:/) })
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(beforeRequest).not.toHaveBeenCalled()
+    expect(tools.execute).not.toHaveBeenCalled()
+  })
+
+  it('keeps the last failed tool observation and usage when protected context cannot fit the next request', async () => {
+    const value = { exitCode: 23, output: 'failed observation:' + 'x'.repeat(20_000),
+      status: 'failed', isError: true, failure: { kind: 'nonzero_exit', message: 'Command exited with nonzero exit code 23.' } }
+    tools.execute.mockResolvedValueOnce({ ok: true, value, isError: true })
+    fetchMock.mockResolvedValueOnce(toolResponse())
+    const observations: CustomRequestObservation[] = []
+    const options = createEvalRequestPolicy({}, (observation) => observations.push(observation))
+    const beforeRequest = vi.spyOn(options.requestPolicy!, 'beforeRequest')
+    const events: StreamEvent[] = []
+    const run = async () => {
+      for await (const event of new CustomAgentAdapter({ ...options, contextBudgetEnabled: true })
+        .stream(input({ modelId: 'gpt-4', toolNames: ['bash'] }), new AbortController().signal)) events.push(event)
+    }
+
+    await expect(run()).rejects.toMatchObject({ code: 'context_budget_exhausted' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(beforeRequest).toHaveBeenCalledOnce()
+    expect(observations).toHaveLength(1)
+    expect(events.filter((event) => event.type === 'tool.result')).toEqual([
+      expect.objectContaining({ result: value, isError: true }),
+    ])
+    expect(events.at(-1)).toMatchObject({ type: 'run.usage', usage: { inputTokens: 10, outputTokens: 2 } })
+  })
+
+  it('still rejects actual UTF-8 request bytes after an enabled context estimate fits', async () => {
+    const options = createEvalRequestPolicy({ maxRequestBytes: 1024 })
+    const beforeRequest = vi.spyOn(options.requestPolicy!, 'beforeRequest')
+    await expect(consume(new CustomAgentAdapter({ ...options, contextBudgetEnabled: true }), input({
+      modelId: 'gpt-4', prompt: '中'.repeat(1500),
+    }))).rejects.toMatchObject({ code: 'budget_exhausted', message: 'budget_exhausted: request body exceeds byte limit' })
+    expect(beforeRequest).toHaveBeenCalledOnce()
+    expect(beforeRequest.mock.calls[0][1]).toBeGreaterThan(1024)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(tools.execute).not.toHaveBeenCalled()
   })
 })

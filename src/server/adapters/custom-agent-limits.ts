@@ -25,7 +25,8 @@ export function resolveCustomMaxTurns(override?: number): number {
   return parsed.data
 }
 
-export type CustomAgentTerminationReason = 'iteration_limit' | 'output_limit' | 'content_filter' | 'model_interrupted'
+export type CustomAgentTerminationReason =
+  | 'iteration_limit' | 'output_limit' | 'content_filter' | 'model_interrupted' | 'context_budget_exhausted'
 
 export class CustomAgentTextOnlyResponseError extends Error {
   constructor(reason: 'unexpected_tool' | 'response_size') {
@@ -47,6 +48,7 @@ export class CustomAgentTerminationError extends Error {
       output_limit: 'Model output reached its token limit before voluntary completion; partial tools were not executed',
       content_filter: 'Model output was stopped by the provider content filter',
       model_interrupted: 'Model stream ended without a consistent stop or tool_calls finish reason',
+      context_budget_exhausted: 'Protected input exceeds the estimated Custom context budget',
     }
     super(`${code}: ${details[code]} (turn ${turns}/${maxTurns})`)
     this.name = 'CustomAgentTerminationError'

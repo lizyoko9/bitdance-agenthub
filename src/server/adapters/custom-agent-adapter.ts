@@ -15,6 +15,10 @@ import {
   CustomRequestTracker, mergeCustomRequestUsage, readCustomRequestUsage,
   type CustomAgentAdapterOptions, type CustomRequestStatus,
 } from './custom-request-policy'
+import {
+  buildArchivedBashContextResult, createCustomContextBudget, resolveCustomContextBudgetEnabled, trimCustomRunContext,
+  type CustomContextArchiveResult, type CustomContextExchange,
+} from './custom-context-budget'
 import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './types'
 
 /**
@@ -41,9 +45,23 @@ const MAX_IMAGES_PER_MESSAGE = 5
 export class CustomAgentAdapter implements AgentPlatformAdapter {
   readonly name = 'custom' as const
   private readonly maxTurns: number
+  private readonly contextBudgetEnabled: boolean
+  private readonly artifactPagingEnabled: boolean
+  private readonly bashOutputArchiveEnabled: boolean
 
   constructor(private options: CustomAgentAdapterOptions = {}) {
     this.maxTurns = resolveCustomMaxTurns(options.maxTurns)
+    this.contextBudgetEnabled = resolveCustomContextBudgetEnabled(options.contextBudgetEnabled)
+    const artifactPaging = process.env.AGENTHUB_CUSTOM_ARTIFACT_PAGING
+    if (options.artifactPagingEnabled === undefined && artifactPaging !== undefined && artifactPaging !== 'on' && artifactPaging !== 'off') {
+      throw new Error('Invalid AGENTHUB_CUSTOM_ARTIFACT_PAGING: expected on or off')
+    }
+    this.artifactPagingEnabled = options.artifactPagingEnabled ?? (artifactPaging === 'on')
+    const bashOutputArchive = process.env.AGENTHUB_CUSTOM_BASH_OUTPUT_ARCHIVE
+    if (options.bashOutputArchiveEnabled === undefined && bashOutputArchive !== undefined && bashOutputArchive !== 'on' && bashOutputArchive !== 'off') {
+      throw new Error('Invalid AGENTHUB_CUSTOM_BASH_OUTPUT_ARCHIVE: expected on or off')
+    }
+    this.bashOutputArchiveEnabled = options.bashOutputArchiveEnabled ?? (bashOutputArchive === 'on')
     this.options = { ...options, requestTimeoutMs: resolveCustomRequestTimeoutMs(options.requestTimeoutMs) }
   }
 
@@ -64,7 +82,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       : buildClient(modelProvider, apiKey, input.apiBaseUrl, this.options)
 
     const textOnlyLimit = this.options.textOnlyResponseMaxBytes
-    const toolDefs = textOnlyLimit === undefined ? toolRegistry.resolve(input.toolNames) : []
+    const toolNames = textOnlyLimit === undefined ? input.toolNames.filter(name => name !== 'read_bash_output') : []
+    const archiveBashOutput = this.bashOutputArchiveEnabled && toolNames.includes('bash')
+    if (archiveBashOutput) toolNames.push('read_bash_output')
+    const toolDefs = toolRegistry.resolve(toolNames)
     const apiTools = toolDefs.map(toApiTool)
 
     const ctx: ToolContext = {
@@ -73,6 +94,8 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       agentId: input.agentId,
       runId: input.runId,
       abortSignal: signal,
+      ...(this.artifactPagingEnabled ? { artifactPagingEnabled: true } : {}),
+      ...(archiveBashOutput ? { bashOutputArchiveEnabled: true } : {}),
     }
 
     // 构造 user message content：若 agent 声明 vision + 实际有图片，走 multimodal blocks
@@ -90,6 +113,11 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       ...(input.history ?? []),
       { role: 'user', content: userContent },
     ]
+    const context = this.contextBudgetEnabled ? {
+      budget: createCustomContextBudget(modelProvider, modelId, apiTools, this.options.requestSettings?.max_completion_tokens ?? undefined),
+      fixedMessageCount: messages.length,
+      exchanges: [] as CustomContextExchange[],
+    } : undefined
 
     let turn = 0
     // 跨 turn 累加 token 用量；run 结束前 yield run.usage 给 AgentRunner 落库
@@ -105,6 +133,17 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     while (turn < this.maxTurns) {
       if (signal.aborted) return
       turn++
+      if (context) {
+        const { fits } = trimCustomRunContext(messages, context.fixedMessageCount, context.exchanges, context.budget)
+        if (!fits) {
+          yield baseEvent(input, {
+            type: 'run.usage',
+            runId: input.runId,
+            usage: { ...runUsage, model: modelId },
+          })
+          throw new CustomAgentTerminationError('context_budget_exhausted', turn, this.maxTurns)
+        }
+      }
 
       const messageId = newMessageId()
       yield baseEvent(input, {
@@ -264,6 +303,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       }
 
       const toolCalls = Array.from(toolCallBuffer.values()).filter((tc) => tc.id && tc.name)
+      const exchangeStart = messages.length
 
       // 写回 assistant message
       // DeepSeek thinking-mode 模型要求把 reasoning_content 一起回传到下一轮，
@@ -305,6 +345,8 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       }
 
       // 执行工具
+      let exchangeHadError = false
+      const archiveResults: CustomContextArchiveResult[] = []
       for (const tc of toolCalls) {
         let args: unknown
         try {
@@ -346,13 +388,15 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
 
         const result = await toolRegistry.execute(tc.name, args, ctx)
         const value = result.ok ? result.value : { error: result.error }
+        const isError = !result.ok || result.isError === true
+        exchangeHadError ||= isError
 
         yield baseEvent(input, {
           type: 'tool.result',
           messageId,
           callId: tc.id,
           result: value,
-          isError: !result.ok || result.isError === true,
+          isError,
         })
 
         // 工具结果含 artifactId 视为「创建了产物」的约定，统一由 adapter 发布
@@ -394,12 +438,21 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           })
         }
 
+        if (context && archiveBashOutput && tc.name === 'bash' && !isError) {
+          const archived = buildArchivedBashContextResult(value, messages.length - exchangeStart)
+          if (archived) archiveResults.push(archived)
+        }
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
           content: JSON.stringify(value),
         })
       }
+      context?.exchanges.push({
+        messageCount: messages.length - exchangeStart,
+        hadError: exchangeHadError,
+        ...(archiveResults.length > 0 ? { archiveResults } : {}),
+      })
 
       if (msgUsage.inputTokens > 0 || msgUsage.outputTokens > 0) {
         yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })

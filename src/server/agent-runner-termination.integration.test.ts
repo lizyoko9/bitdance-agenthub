@@ -187,12 +187,14 @@ function modelResponse(toolCall: boolean, usage: Record<string, unknown> = {
   })
 }
 
-async function runConversation(maxTurns: number) {
-  registry.adapter = new CustomAgentAdapter({ maxTurns, maxRetries: 0 })
+async function runConversation(maxTurns: number, options: {
+  contextBudgetEnabled?: boolean; modelId?: string; prompt?: string
+} = {}) {
+  registry.adapter = new CustomAgentAdapter({ maxTurns, maxRetries: 0, contextBudgetEnabled: options.contextBudgetEnabled })
   const agent = await agents.createCustomAgent({
     name: 'Termination regression fixture', avatar: '🤖', description: 'Offline termination test',
     capabilities: [], systemPrompt: 'Use the workspace tools, then finish.',
-    modelProvider: 'openai', modelId: 'fixture-model', toolNames: ['fs_list'], skillIds: [],
+    modelProvider: 'openai', modelId: options.modelId ?? 'fixture-model', toolNames: ['fs_list'], skillIds: [],
     apiKey: 'fixture-key-not-a-credential',
   })
   const conversation = await conversations.createConversation({ mode: 'single', agentIds: [agent.id] })
@@ -205,7 +207,8 @@ async function runConversation(maxTurns: number) {
     if (event.type === 'run.end') finish(event)
   })
   try {
-    const sent = await conversations.sendMessage({ conversationId: conversation.id, content: 'Inspect the workspace and finish.' })
+    const sent = await conversations.sendMessage({ conversationId: conversation.id,
+      content: options.prompt ?? 'Inspect the workspace and finish.' })
     const end = await ended
     expect(sent.runIds).toEqual([end.runId])
     const run = await client.db.query.agentRuns.findFirst({ where: eq(client.schema.agentRuns.id, end.runId) })
@@ -258,5 +261,16 @@ describe('AgentRunner termination propagation through conversation services', ()
     expect(result.run).toMatchObject({ status: 'complete', error: null, usage: { inputTokens: 24, outputTokens: 6 } })
     expect(result.messages.some((message) => message.parts.some((part) => part.type === 'text' && part.content === 'The task is finished.'))).toBe(true)
     expect(result.messages.every((message) => message.status === 'complete')).toBe(true)
+  })
+
+  it('persists opt-in protected context exhaustion as failed before any model transport', async () => {
+    const result = await runConversation(2, { contextBudgetEnabled: true, modelId: 'gpt-4', prompt: 'x'.repeat(20_000) })
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(result.end).toMatchObject({ status: 'failed', error: expect.stringMatching(/^context_budget_exhausted:/) })
+    expect(result.run).toMatchObject({ status: 'failed', error: result.end.error })
+    expect(result.events.filter((event) => event.type === 'tool.call')).toHaveLength(0)
+    expect(result.messages.some((message) => message.parts.some((part) =>
+      part.type === 'text' && part.content.includes('[失败] context_budget_exhausted:')))).toBe(true)
   })
 })

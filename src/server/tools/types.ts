@@ -10,6 +10,8 @@ export interface ToolContext {
   agentId: string
   runId: string
   abortSignal: AbortSignal
+  artifactPagingEnabled?: boolean
+  bashOutputArchiveEnabled?: boolean
 }
 
 export type ToolResult =

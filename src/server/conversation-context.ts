@@ -138,7 +138,7 @@ export async function buildHistoryFor(
     items.push({ msgId: msg.id, isPinned: pinnedIdSet.has(msg.id), serialized, tokens })
   }
 
-  if (tokenBudget !== undefined && tokenBudget > 0) {
+  if (tokenBudget !== undefined && tokenBudget >= 0) {
     let total = items.reduce((s, it) => s + it.tokens, 0)
     // 超预算时，从老到新（按 items 顺序）丢非 pinned，直到符合预算
     for (let i = 0; i < items.length && total > tokenBudget; i++) {

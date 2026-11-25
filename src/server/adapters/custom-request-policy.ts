@@ -55,6 +55,9 @@ export interface CustomToolPolicy {
 
 export interface CustomAgentAdapterOptions {
   maxTurns?: number
+  contextBudgetEnabled?: boolean
+  artifactPagingEnabled?: boolean
+  bashOutputArchiveEnabled?: boolean
   maxRetries?: number
   requestTimeoutMs?: number
   textOnlyResponseMaxBytes?: number
