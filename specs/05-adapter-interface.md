@@ -186,6 +186,18 @@ interface AdapterInput {
 
 Orchestrator 计划阶段可能在收到 `plan_tasks` 后主动停止消费 generator，这属于调用方完成阶段；上限异常只在循环实际耗尽时抛出，不在 `finally` 中抛出，避免把有效计划误标为达到上限。
 
+### 同一 Run 的可选上下文预算
+
+构造选项 `contextBudgetEnabled` 优先于环境变量 `AGENTHUB_CUSTOM_CONTEXT_BUDGET=on|off`，默认关闭。开启时，Custom 在每次请求前使用现有模型窗口，预留较大的输出额度和 512 tokens 余量。输入估算计入模型可见消息、工具 schema 与每张图的固定 4096-token 估价。
+
+普通 Custom Run 配备原生 `bash` 且启用 `AGENTHUB_CUSTOM_BASH_OUTPUT_ARCHIVE=on` 时自动提供 `read_bash_output`。可信构造选项 `bashOutputArchiveEnabled` 优先，默认关闭。归档独立于上下文裁剪和产物分页，回执沿现有 `tool.result` 路径传输。见 Spec 07。
+
+预算不足时从模型上下文中移除较旧的完整工具交换。一次交换包含一条 assistant 工具动作及其全部工具结果。初始系统消息、历史和本轮用户输入、最近一次交换、最近一次含错误的交换均保留。
+
+保留交换仍超额时，单条成功的原生 Bash 截断结果可以用更小的回读表示替代预览，前提是原始输出已有完整且未过期的归档。按估算节省量从大到小替换，保留调用与结果的配对和顺序。替代结果用 `contextCompacted: true` 标记，附原退出状态、截断标志、归档回执和 `read_bash_output` 回读提示。保留交换里的失败结果和不可回读结果维持原内容。
+
+估算后仍超额会保留已观测 usage，并在调用 provider 前以 `context_budget_exhausted` 结束 Run。工具事件与持久化消息继续记录原始执行结果，评测的 HTTP 和 UTF-8 字节额度仍由既有策略检查。
+
 ### 可选运行时评测策略
 
 `CustomAgentAdapter` 构造函数可接收 `CustomAgentAdapterOptions`（`src/server/adapters/custom-request-policy.ts`）：`maxTurns` 指定上述单 run 轮数上限，`requestSettings` 限定可覆盖 `reasoning_effort` / `max_completion_tokens`，`maxRetries` 控制 SDK 重试，`requestPolicy` 提供发送前检查和逐请求观察，`toolPolicy` 提供可选的工具调用前检查。可选 `requestTimeoutMs` 是正安全整数且不得超出 timer 域 `2_147_483_647`，显式传入 SDK 的 `timeout`；省略时保留 SDK 默认。评测 profile 从有效 Actor 总时限传入该值，并继续通过 AbortSignal 约束剩余任务时间。普通应用不传评测策略时，仍使用通常请求参数和 SDK 两次重试；轮数按上述环境变量/默认值解析。调用保留 `AbortSignal`，不改变 `AdapterInput` 或 `StreamEvent`。

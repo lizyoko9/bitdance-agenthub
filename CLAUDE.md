@@ -298,6 +298,7 @@ Codex adapter 额外约束：运行时 `CODEX_HOME` / `CODEX_SQLITE_HOME` 指向
 - `specs/delivery-validation/spec.md` — 交付规则生成、版本保存、同会话复用与快照验收
 - `specs/orchestrator/spec.md` — Orchestrator 逐完成调度、取消排空与重叠写冲突
 - `specs/tools/spec.md` — 工具系统与审批；已取得结果的执行错误、Bash 状态传播与显式失败原因；原生 stdout/stderr 来源与共享有界采集
+- [Spec 07「Bash 原始输出归档与回读」](./specs/07-tools.md#bash-原始输出归档与回读) — 普通 Custom Run 的可选 Bash 输出归档和 `read_bash_output`。
 - `specs/persistence/spec.md` — SQLite/Drizzle 持久化
 - `specs/frontend/spec.md` — 前端状态与渲染
 - `specs/agent-builder/spec.md` — Agent 创建/编辑

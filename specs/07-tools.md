@@ -73,7 +73,7 @@ export const toolRegistry = buildRegistry()
 | `write_artifact` | 创建聊天内可预览 / 可交接产物 | 写 DB | 需要交付 artifact、网页原型、文档、PPT 的 agent；不用于本地源码落盘 |
 | `deploy_artifact` | 为 web_app 生成部署发布状态 | 写 `.agenthub-data/deployments`；可选发布到用户配置的外部静态目录；返回 preview path 与下载路径 | 前端 / web app 产出 agent |
 | `deploy_workspace` | 为 workspace 内已构建的静态目录生成部署发布状态 | 复制 workspace 静态文件到 `.agenthub-data/deployments`；可选发布到用户配置的外部静态目录 | 本地项目 / 前端代码 agent |
-| `read_artifact` | 读已有产物的完整内容 | 读 DB | 跨任务复用产物的 agent（Orchestrator 派的子 agent 常用） |
+| `read_artifact` | 读已有产物，Custom 支持分页 | 读 DB | 跨任务复用产物的 agent（Orchestrator 派的子 agent 常用） |
 | `read_attachment` | 读用户上传附件 | 读文件系统 | 处理用户文档 / 文本附件的 agent |
 | `ask_user` | 向用户发起结构化选择题 | 等待用户回答（in-memory pending） | 需要澄清范围 / 风格 / 平台 / 风险选择的 agent |
 | `plan_tasks` | Orchestrator 拆解子任务 | 无（输出端工具） | **仅 Orchestrator** |
@@ -81,6 +81,7 @@ export const toolRegistry = buildRegistry()
 | `fs_read` | 读 workspace 内文本文件 | 读文件系统 | 需要看用户项目代码的 agent |
 | `fs_write` | 写 workspace 内文本文件 | 写文件系统 | 需要生成 / 修改文件的 agent |
 | `bash` | 在 workspace 内跑 shell 命令 | 进程 / 文件系统 | 需要 git / 编译 / 测试的 agent |
+| `read_bash_output` | 搜索或按范围回读归档的 Bash stdout/stderr | 读私有输出归档 | 自动附加到启用归档且已配备 Bash 的普通 Custom Run |
 | `load_skill` | 按需加载已装备 Skill 的完整方法（渐进披露） | 读 DB | 自动可用（agent 选了 Skill 时；不占用户勾选），见 spec 13 |
 | `install_skill` | 从 GitHub 链接安装 Skill 到当前 agent | 出站 fetch + 写 DB + 审批门 | **opt-in 额外能力**，默认关闭、用户显式勾选，见 spec 16 + CLAUDE.md §5.5 |
 
@@ -172,7 +173,13 @@ write_artifact({
 
 **作用域**：只能读**当前会话**的 artifact（`WHERE conversation_id = ctx.conversationId`），防越权。
 
-**返回值**：`{ id, type, title, content, version }`，content 是完整的 `ArtifactContent`（可能很大，调用方自行决定塞回 LLM 多少）。
+默认返回 `{ id, type, title, content, version }`，其中 `content` 是完整的 `ArtifactContent`。
+
+Custom 调用可加 `page: { offsetBytes?, maxBytes?, expectedSha256? }`。分页从 SQLite 保存的 JSON 原文中读取完整 UTF-8 字符，单页原文最多 16 KiB，`maxBytes` 的范围是 4 到 16,384。响应包含 `id`、`type`、`version` 和 `page`。页内有 `contentChunk`、`offsetBytes`、`nextOffsetBytes`、`totalBytes`、`sha256` 和 `encoding: 'utf8-json'`。分页长度按原文字节计量，模型请求还包含外层 JSON 和转义开销。
+
+续读使用同一产物 ID、上页的 `nextOffsetBytes` 和 `sha256`。到达末尾时 `nextOffsetBytes` 为 `null`。服务端沿用会话归属检查，并拒绝取消、摘要不匹配及非法偏移的分页请求。旧版本按自身 ID 续读。删除产物后，该 ID 的引用失效。
+
+可用 `AGENTHUB_CUSTOM_ARTIFACT_PAGING=on` 为 Custom 的大产物读取自动返回第一页。默认关闭。未指定分页且正文在阈值内的调用继续返回完整内容。
 
 ### read_attachment
 
@@ -391,6 +398,20 @@ curl -s http://127.0.0.1:3000/health
 - 管道标签描述 shell 重定向后的来源。例如 `2>&1` 会把文本路由到 `stdout`，不能根据错误措辞反推原始 `stderr`。`stderr` 非空本身不判失败。空字符串表示没有观察到文本，不单独证明进程曾启动或正常结束；执行前取消仍由 `aborted` / 退出状态区分。
 
 新增字段沿既有通用 JSON 结果进入 Custom 的下一次模型请求、AgentRunner 消息持久化、SSE/store 与结果详情；原 `output` 预览和诊断消费者继续可用，旧记录缺少具名字段时保持可读。不新增 SQL 列；序列化增加一份已保留原始文本及字段开销，实际请求体字节限制不变。该契约仅覆盖 AgentHub 原生 `bash`，不改变 Claude Code / Codex SDK 自有 shell 工具。
+
+#### Bash 原始输出归档与回读
+
+`AGENTHUB_CUSTOM_BASH_OUTPUT_ARCHIVE=on` 为普通 Custom Run 启用归档与 `read_bash_output`。默认关闭。Run 使用原生 `bash` 时自动附加回读工具，无需另选权限。隔离执行及 SDK 自有 shell 沿用各自的工具契约。
+
+`bash` 在截断预览之前分别把 stdout、stderr 字节写入服务端私有目录。每次总量上限为 8 MiB，其中 512 KiB 预留给 stderr，stdout 最多保留 7.5 MiB。stderr 可使用总量内的剩余空间。两条流各自保留连续的原始字节前缀，省略的字节通过 `partial` 和对应流的 `complete: false` 标明。
+
+每会话最多 16 个已封存归档或在写中的归档。若命令未中断且预览完整，结束时丢弃临时归档，省略归档回执，包括非零退出。超时、中止等中断仍可保留已观察到的部分证据。`outputArchive.status` 可为 `complete`、`partial` 或 `unavailable`。可读回执包括 `archiveId`、`expiresAt`、每个 pipe 的 `bytes`、`sha256`、`complete`。归档状态与退出码、`isError` 及预览截断分别记录。
+
+归档引用在 24 小时后失效。Node 服务启动时和运行期间每小时尝试清理所有会话的过期文件，包括归档捕获关闭时。申请归档和删除会话时也会清理相应会话下的文件，扫描不会跟随符号链接。
+
+同一个 `AGENTHUB_DATA_DIR` 下的 Bash 归档共享 1 GiB 额度。封存归档按两个流的实际字节数计费，在写的归档预留完整的 8 MiB。归档申请在同一个 SQLite 写事务里检查余额和创建预留目录，事务不包含命令执行。额度不足时先尝试回收所有会话的过期归档。余额仍不足时，命令照常执行，需要归档的结果返回 `unavailable`，原因为 `archive_storage_quota_exhausted`。额度只计算归档的原始输出及其预留空间。
+
+`read_bash_output` 接受 `archiveId`、`stream` 和 `action`。`search` 使用大小写敏感的字面 `query`，最多 256 个 UTF-8 字节，返回最多 20 个命中字节偏移与 `nextOffsetBytes`。`read` 使用 `offsetBytes` 和 `maxBytes` 获取 4 至 4,096 字节范围内的文本。文本响应保留完整的 UTF-8 字符，原始文件中的无效编码显示为替换字符。查询只访问当前会话中已封存且未过期的归档。部分覆盖的搜索结果只说明已捕获范围内的情况。
 
 失败时额外返回 `failure: { kind, message }`，成功时完全省略。`kind` 按 `timeout > aborted > signal > nonzero_exit > unknown_exit` 决定；`message` 自动陈述已有进程事实，并由模型结果、命令 evidence 的 `error` 和 supervisor 错误诊断共用。解释单独存放，不能追加到或改写 `output`。历史结果没有 failure 时，supervisor 保留原有诊断 fallback。
 
