@@ -587,3 +587,9 @@ class AgentRegistry {
 ### 已取得结果的执行失败
 
 AgentHub 工具的 `ToolResult` 成功分支支持 `isError?: boolean`。Custom 与 AgentHub MCP bridge 使用 `!result.ok || result.isError === true` 翻译错误标志，保留完整 value；模型通过工具 JSON 内容中的明确 status/isError 观察执行状态。省略 metadata 的已有工具保持行为；Adapter 不根据工具名称、输出文本或退出码猜测业务结果。命令失败不直接中止工具循环。SDK 自管 Bash 的协议继续由对应 SDK 负责。
+
+### Custom 请求投影
+
+普通 Custom Run 可用 `AGENTHUB_CUSTOM_CONTEXT_TRACE=on` 开启本地追踪。AgentRunner 记录触发消息和已选历史来源，Adapter 在裁剪后、调用 SDK 前回传同一份请求参数。工具结果通过 Run、消息 ID 和调用 ID 关联原始记录。记录区分即将交给 SDK 的 `prepared` 和预算预检拦截的 `context_budget_rejected`，实际 HTTP 尝试和用量沿用请求追踪器。
+
+从 `GET /api/conversations/{id}/runs/{runId}/context-projections` 读取同一会话下的记录。列表包含摘要、字节数、来源与正文保存状态，指定 `?turn=1` 可查看该轮保存的请求 JSON。正文每请求 128 KiB、每 Run 2 MiB、共享 64 MiB。元数据每 Run 最多 64 条、共享 2,048 条。记录在 24 小时时从读取结果过期，由定期清理回收。快照包含实际提示内容，配置中的 API 凭据和 HTTP 请求头留在传输层。

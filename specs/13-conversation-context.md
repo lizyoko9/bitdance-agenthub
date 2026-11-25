@@ -394,3 +394,9 @@ compact 成功后，service 额外写一条 `role='system'` 的提示消息，�
 - Spec 05（adapter interface）：`AdapterInput.history` 字段在 spec 05 描述
 - Spec 06（orchestrator flow）：两条上下文注入路径**已分工、不重叠**——被 Orchestrator 分派的 sub-agent（`args.overridePrompt` 已设）跳过本 spec 的 `buildHistoryFor`，只用 spec 06 的 `buildSubAgentPrompt`（`<recent_conversation>` + pinned + artifacts + task）作唯一上下文；只有普通会话轮次（用户直发 / @mention）才走 `buildHistoryFor` 注入 `[名字]` 前缀历史。这同时守住了 spec 06「子 agent 不看完整群聊历史」的隔离原则
 - Spec 09（frontend）：pinned 消息的 UI 操作不变，本 spec 仅消费其结果
+
+## 用户确认的会话记忆
+
+会话工具栏的记忆入口用于保存、修订和停用稳定事实。每个版本包含事实 ID、修订号、可选来源消息与过期时间。事实作用域为本会话，可限定给其中一位 Agent。同一事实的并发编辑按预期修订号仲裁。普通 Custom Run 在剩余输入预算内注入最多 4 KiB 的有效事实，作为用户上下文数据。委派和隔离任务沿用各自的输入边界。
+
+普通 Custom Run 的 `search_conversation_history` 在当前会话最近 500 条已完成的用户及 Agent 消息里做字面检索，最多返回十条文本摘录及消息 ID，使用 SQLite 的既有能力。记忆与检索文本的权限和工具授权由 Hub 分别管理。

@@ -198,6 +198,8 @@ Custom 调用可加 `page: { offsetBytes?, maxBytes?, expectedSha256? }`。分�
 
 **容量**：`MAX_TEXT_CHARS = 50_000`。
 
+普通 Custom 调用可用 `page: { offsetBytes?, maxBytes?, expectedSha256? }` 分页读取文本或 PDF 的抽取文本。返回原有附件元数据，PDF 仍带 `pageCount` 和适用的 `note`，正文用 `page` 返回。续读用同一会话中的附件 ID，沿用上传文件 **20 MiB** 上限。PDF 字节位置和摘要以抽取并去除首尾空白后的文本为准，每次读取都从现有附件提取。
+
 ### ask_user
 
 源文件：`src/server/tools/ask-user.ts`、`src/server/pending-questions.ts`
@@ -311,6 +313,12 @@ Custom 调用可加 `page: { offsetBytes?, maxBytes?, expectedSha256? }`。分�
 - 仅 utf-8
 
 **返回**：`{ path, absolutePath, cwd, size, content, truncated }`
+
+普通 Custom 调用可用 `page: { offsetBytes?, maxBytes?, expectedSha256? }`。分页沿用 workspace 归属和 1 MiB 文件上限，返回 `{ path, absolutePath, cwd, size, page }`。分页限定于实际工作目录下的文件，并在取消时终止读取。
+
+`fs_read` 和 `read_attachment` 的分页响应均使用 `page: { encoding: 'utf8', contentChunk, offsetBytes, nextOffsetBytes, totalBytes, sha256 }`。可请求 4 至 16,384 字节，默认 16 KiB，页尾对齐 UTF-8 字符。长度按正文 UTF-8 字节计量，外层 JSON 和转义额外计入实际请求体积。续读传入上页 `nextOffsetBytes` 和 `sha256`，到末尾时偏移为 `null`。文本变化会导致摘要不匹配，可从首段重新开始。分页在读时使用现有文件，引用跟随文件的权限和生命周期。
+
+设置 `AGENTHUB_CUSTOM_TEXT_PAGING=on` 时，普通 Custom 的无分页请求在正文超过 16 KiB 时自动返回首段，较小结果沿用原格式。该设置默认关闭。
 
 ### fs_write
 

@@ -305,6 +305,7 @@ Codex adapter 额外约束：运行时 `CODEX_HOME` / `CODEX_SQLITE_HOME` 指向
 - `specs/platform-security/spec.md` — 平台安全与命令黑名单
 - `specs/desktop-electron/spec.md` — Electron 桌面版
 - `specs/conversation-context/spec.md` — 跨 run 上下文
+- `openspec/changes/finish-context-retention-and-memory/design.md` — 工作区和附件续读、Custom 请求投影、会话记忆与待审 Skill
 - `specs/mobile-companion/spec.md` — 移动伴随 App
 
 ### `specs/`（编号版详细规格）
