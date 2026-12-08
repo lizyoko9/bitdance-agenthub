@@ -20,6 +20,7 @@ import type Database from 'better-sqlite3'
 
 import { BUILTIN_AGENTS, UI_DESIGNER_ARTIFACT_PROMPT_HINT } from './builtin-agents'
 import { BUILTIN_SKILLS } from './builtin-skills'
+import { ensureMessageSearchIndex } from './message-search-index'
 
 const FRONTEND_DEPLOYMENT_PROMPT_HINT =
   'deploy_artifact / deploy_workspace 返回的 previewPath 是当前 AgentHub 实例下的相对路径，不要在文字总结里把它改写成公网域名或自造完整 URL；让用户点击部署卡片按钮，或原样引用 previewPath。'
@@ -466,4 +467,5 @@ export function bootstrapDatabase(sqlite: Database.Database): void {
   ensureBuiltinAgents(sqlite)
   upgradeBuiltinAgents(sqlite)
   ensureBuiltinSkills(sqlite)
+  ensureMessageSearchIndex(sqlite)
 }
