@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -9,6 +9,21 @@ export function afterPack({ appOutDir, arch, packager, targets }) {
   const dmg = targets.find(target => target.name === 'dmg')
   if (!dmg) return
   const bundle = path.join(appOutDir, packager.appInfo.productFilename + '.app')
+  const aliases = '.next/standalone/.next/node_modules'
+  const generated = path.join(packager.projectDir, aliases)
+  const installed = path.join(bundle, 'Contents/Resources/app.asar.unpacked', aliases)
+  // The builder inserts a node_modules exclusion before the first explicit dependency glob.
+  // Check the actual bundle, including scoped aliases and their symlink targets.
+  for (const entry of readdirSync(generated)) {
+    const names = entry.startsWith('@')
+      ? readdirSync(path.join(generated, entry)).map(name => path.join(entry, name))
+      : [entry]
+    for (const name of names) {
+      if (!existsSync(path.join(installed, name, 'package.json'))) {
+        throw new Error(`Missing packaged Next.js dependency alias: ${name}`)
+      }
+    }
+  }
   bundles.set(arch, bundle)
   if (dmg.options.size != null) return
 
