@@ -58,7 +58,7 @@
 
 | 层 | 改动 | 文件 |
 |---|---|---|
-| L1 DB | 加 `messages_fts` 虚拟表 + 3 触发器 + 迁移 | `src/db/migrate-add-message-search.ts` |
+| L1 DB | 启动时准备 `messages_fts` 虚拟表和三个触发器 | `src/db/message-search-index.ts` |
 | L3 Service | 新 `search-service.ts`（纯函数） | `src/server/search-service.ts` |
 | L3 API | 新 `/api/search` GET 路由 | `src/app/api/search/route.ts` |
 | L4 Store | 新 `searchStore`（Zustand + Immer） | `src/stores/search-store.ts` |
@@ -118,82 +118,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 
 ### 5.2 三个触发器
 
-**关键优化**：`WHEN new.status != 'streaming'` —— 流式中的消息**不**同步进 FTS（用户搜半截无意义，且避免流式期间反复触发；终态 `'complete'` / `'error'` / `'aborted'` 一次性同步）。
+每条终态消息的所有 `text` part 按消息内的顺序以空格连接，写入同一条 FTS 行；行号与 `messages.rowid` 一致。没有文本的消息不产生索引行，片段高亮可能跨越两个文本 part 的边界。
 
-**实现细节**：`text` part 用 `GROUP_CONCAT(..., ' ')` 合并到单条 FTS 行。**原因**：FTS5 对 `rowid` 强制 UNIQUE 约束；同一 message 有 ≥ 2 个 text part 时直接 `INSERT ... SELECT` 会报 `constraint failed`。把全部 text part 拼成一个 content 字段后，1 个 message 对应 1 个 FTS 行，避免冲突。
-
-**取舍**：snippet 可能跨越多个 part 边界（在 FTS5 snippet 视图里它们已合并成一整段）。对搜索结果展示可接受——用户关心的是"这段话在哪"，不关心 part 边界。
-
-```sql
--- INSERT：仅当消息不在 streaming 状态
-CREATE TRIGGER IF NOT EXISTS messages_fts_ai
-AFTER INSERT ON messages
-WHEN new.status != 'streaming'
-BEGIN
-  INSERT INTO messages_fts(rowid, content)
-  SELECT new.rowid,
-    (SELECT GROUP_CONCAT(json_extract(value, '$.content'), ' ')
-     FROM json_each(new.parts)
-     WHERE json_extract(value, '$.type') = 'text');
-END;
-
--- UPDATE：先删后插，仅当消息不在 streaming 状态
-CREATE TRIGGER IF NOT EXISTS messages_fts_au
-AFTER UPDATE ON messages
-WHEN new.status != 'streaming'
-BEGIN
-  DELETE FROM messages_fts WHERE rowid = old.rowid;
-  INSERT INTO messages_fts(rowid, content)
-  SELECT new.rowid,
-    (SELECT GROUP_CONCAT(json_extract(value, '$.content'), ' ')
-     FROM json_each(new.parts)
-     WHERE json_extract(value, '$.type') = 'text');
-END;
-
--- DELETE：级联清（无 WHEN 守卫，删除时总该清）
-CREATE TRIGGER IF NOT EXISTS messages_fts_ad
-AFTER DELETE ON messages
-BEGIN
-  DELETE FROM messages_fts WHERE rowid = old.rowid;
-END;
-```
-
-注：`messages` 的 `onDelete: 'cascade'` 已经把 `conversations` 删除时连带清掉 messages，所以 `messages_fts_ad` 触发后 FTS 也会被清。
+| 消息操作 | 索引操作 |
+|---|---|
+| 新增终态消息 | 写入文本；跳过 `streaming` |
+| 修改 `parts` 或 `status` | 移除旧文本，再按新状态写入；连续流式更新跳过，终态重新转为流式时移除旧条目 |
+| 删除消息（含删除会话时的级联） | 按消息行号移除索引条目 |
 
 ### 5.3 迁移
 
-文件名：`src/db/migrate-add-message-search.ts`（与项目其他 `migrate-add-*.ts` 平级，不另开 migrations 目录）。
+`bootstrapDatabase` 在应用首次打开 SQLite 连接时调用 `src/db/message-search-index.ts`。已有的独立入口 `tsx src/db/migrate-add-message-search.ts` 也使用同一套初始化逻辑。
 
-风格与现有迁移一致（参考 `migrate-add-conversation-pin.ts`）：
-
-- 顶层脚本，运行时直接 `db.run(sql.raw(...))`
-- 用 `safeRun(stmt, marker)` 工具函数 + try/catch 实现幂等
-- DDL 用 `IF NOT EXISTS` 守卫；DML（回填）查重后跳过
-
-内容顺序：
-1. `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts ...`
-2. `CREATE TRIGGER IF NOT EXISTS messages_fts_ai/au/ad ...` × 3
-3. **回填**（只在 `messages` 表非空时执行）：
-
-```sql
-INSERT INTO messages_fts(rowid, content)
-SELECT m.rowid, json_extract(value, '$.content')
-FROM messages m, json_each(m.parts)
-WHERE json_extract(value, '$.type') = 'text';
-```
-
-4. 输出 `console.log('done')`，与现有脚本风格一致
-
-迁移必须**幂等**（重跑不报错、不重复插入）。
+- 索引表和三个触发器均为当前定义时，仅读取 SQLite 的结构元数据，直接结束。
+- 新数据库、结构缺失或安装过旧触发器的数据库会在同一个写事务内建立索引和触发器，并一次性回填当前终态消息中的文本。原始消息保留在 `messages`。
+- 遇到无效 JSON 或非数组格式的历史 `parts`，跳过该条消息的索引，继续回填其余有效文本。
+- 取得写锁后再确认一次结构，避免两个应用进程同时启动时重复回填。任何一步失败均回滚，修复原因后可以重试。
 
 ### 5.4 风险与边界
 
 | 风险 | 应对 |
 |---|---|
 | `better-sqlite3` 是否带 FTS5 | 已验证 `PRAGMA compile_options` 含 `ENABLE_FTS5`；trigram 工作正常 |
-| 流式消息反复 UPDATE 触发器 | 触发器带 `WHEN new.status != 'streaming'`，流式期间不触发；只在终态一次性同步 |
+| 流式消息反复 UPDATE 触发器 | 连续流式更新跳过，进入终态时建立索引 |
 | 中文 2 字查询无匹配 | 走 LIKE 兜底路径（见 §7.2） |
-| 回填大表慢 | 1k–50k 范围 < 1s；50k+ 才需分批 INSERT |
+| 回填大表慢 | 仅创建或修复索引时读取历史；正常重启仅比对索引结构 |
 
 ---
 
@@ -251,49 +200,16 @@ export async function countSearchMatches(query: string): Promise<number>
   - 以 `*` 结尾 → 透传（让 FTS5 走 prefix 匹配 `render*`）
   - 含 `(` → 透传（让 FTS5 报语法错误，我们转成 `INVALID_QUERY`）
   - 其他 → 透传
-  理由：plan 早期版本"全部用双引号包裹"是错的——会把 `render*` 变成字面 phrase，prefix 搜索失效；会把 `(unclosed` 错误地"修复"成合法 query，丢失 `INVALID_QUERY` 检测。LIKE 路径不需要这层处理（LIKE 是普通子串匹配）。
-- `snippetHtml` 在 SQL 里生成（`snippet(messages_fts, 0, '<mark>', '</mark>', '…', 12)`），前端用 `dangerouslySetInnerHTML` 渲染；源头是用户自己的消息内容（不是 LLM 输出），XSS 风险低
-- LIKE 兜底路径**不生成** `<mark>`（LIKE 没有 snippet 函数），snippet 是裸文本
+- 服务端将正文中的 `&`、`<`、`>` 转义，仅将 FTS 标出的命中范围编码为 `<mark>…</mark>`。React 把正文渲染为文本节点，把命中渲染为 `mark` 元素。用户或 Agent 消息中的 HTML 标签按原文显示。
+- `total` 是相同词、会话和角色过滤后的总命中数。即使最后一页不足 `limit` 或 `offset` 超过最后一页，总数仍一致。
 
-### 7.2 LIKE 兜底 SQL
+### 7.2 短词兜底
 
-```sql
-SELECT
-  m.id, m.conversation_id, m.role, m.agent_id, m.created_at,
-  substr(m.parts, max(1, instr(m.parts, ?) - 30), 80) AS snippet_html,
-  c.title AS conversation_title,
-  a.name AS agent_name,
-  a.avatar AS agent_avatar
-FROM messages m
-JOIN conversations c ON c.id = m.conversation_id
-LEFT JOIN agents a ON a.id = m.agent_id
-WHERE m.parts LIKE '%' || ? || '%'
-  AND (? IS NULL OR m.conversation_id = ?)
-  AND (? IS NULL OR m.role = ?)
-ORDER BY m.created_at DESC
-LIMIT ? OFFSET ?;
-```
+API 沿用 `fallback=like`。查询直接在 `messages_fts.content` 的终态消息正文中查找字面子串。SQLite 的 `lower` 保留 ASCII 大小写不敏感的匹配习惯，`%` 和 `_` 按普通字符匹配。片段取命中点前至多 30 个字符起的 80 个字符，不加高亮。
 
-### 7.3 FTS5 主路径 SQL
+### 7.3 FTS5 主路径
 
-```sql
-SELECT
-  m.id, m.conversation_id, m.role, m.agent_id, m.created_at,
-  snippet(messages_fts, 0, '<mark>', '</mark>', '…', 12) AS snippet_html,
-  bm25(messages_fts) AS rank,
-  c.title AS conversation_title,
-  a.name AS agent_name,
-  a.avatar AS agent_avatar
-FROM messages_fts
-JOIN messages m        ON m.rowid = messages_fts.rowid
-JOIN conversations c   ON c.id = m.conversation_id
-LEFT JOIN agents a     ON a.id = m.agent_id
-WHERE messages_fts MATCH ?
-  AND (? IS NULL OR m.conversation_id = ?)
-  AND (? IS NULL OR m.role = ?)
-ORDER BY rank
-LIMIT ? OFFSET ?;
-```
+查询使用 `messages_fts MATCH`，按 `bm25` 和消息行号排序。SQLite 的 `snippet` 使用每次查询生成的分隔符标记命中位置。服务端在正文转义后转换这些分隔符，以保持 `snippetHtml` 的响应格式。
 
 ---
 
@@ -347,7 +263,7 @@ interface SearchState {
 `runSearch` 内部判定策略（顺序）：
 1. 如果 `query.trim().length < 2` → 清空 hits，不发请求
 2. 计算查询中**中文字符数**（用 `/\p{Script=Han}/gu`）：
-   - 中文字符数 < 3（如 "模型"、"render 渲染"、"ai 模"）→ 带 `fallback=like`（LIKE 对中英都能兜底，不会因中文太短而漏掉）
+   - 中文字符数 < 3（如 "模型"、"render 渲染"、"ai 模"）→ 带 `fallback=like`（采用字面子串匹配）
    - 中文字符数 ≥ 3 → 走 FTS5 路径
 3. 简单规则：宁愿走 LIKE 兜底，**不**做"中英分词后分别查"的复杂逻辑
 
@@ -394,9 +310,9 @@ src/components/message-highlight-layer.tsx // 在 ChatWindow 监听 highlightedM
 | 层级 | 文件 | 关键 case |
 |---|---|---|
 | Unit: service | `src/server/search-service.test.ts` | 空 query、含特殊字符、超长、纯空格、参数边界 |
-| Integration: 触发器 | `src/server/messages-fts-triggers.test.ts` | insert/update/delete 后 FTS 行数正确；多 text part 拆出多条；非 text part 忽略；**`status='streaming'` 时不触发**；`status` 从 streaming → complete 时一次性同步 |
+| Integration: 触发器 | `src/server/messages-fts-triggers.test.ts` | insert/update/delete 后 FTS 行数正确；多个 text part 合到一行；非 text part 忽略；**`status='streaming'` 时不触发**；`status` 从 streaming → complete 时一次性同步 |
 | Integration: 搜索 | `src/app/api/search/route.test.ts` | 中文 3+ 字匹配；英文前缀 `render*`；`bm25` 排序；`snippetHtml` 含 `<mark>`；`conversationId` / `role` 过滤；分页；fallback=like 路径 |
-| Integration: 回填 | `src/db/migrations/migration-backfill.test.ts` | 已有 N 条 messages 跑迁移后，FTS 行数 = N 条消息中 text part 总数 |
+| Integration: 回填 | `src/db/migrate-add-message-search.test.ts` | 终态消息有文本即回填一行，旧索引升级与重启幂等 |
 | E2E | `e2e/global-search.spec.ts`（Playwright） | ⌘K 唤起 → 输入 → 看到结果 → 点击 → 跳转到消息并高亮 → 2s 后高亮消失 |
 
 目标：**80%+ 覆盖率**（service / api / 触发器 / 迁移是重点，UI 端 E2E 覆盖关键路径即可）。

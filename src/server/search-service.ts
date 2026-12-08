@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3'
+import { randomUUID } from 'node:crypto'
 
 import { sqlite as defaultSqlite } from '@/db/client'
 
@@ -22,29 +23,10 @@ export interface SearchResult {
   error?: 'INVALID_QUERY'
 }
 
-type HitRow = {
-  messageId: string
-  conversationId: string
-  conversationTitle: string
-  role: 'user' | 'agent' | 'system'
-  agentId: string | null
-  agentName: string | null
-  agentAvatar: string | null
-  createdAt: number
-  snippetHtml: string
+function escapeSnippetText(text: string): string {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 }
 
-function rowToHit(row: HitRow): SearchHit {
-  return { ...row }
-}
-
-/**
- * Conditional FTS5 quoting:
- * - ends with `*` → pass through (FTS5 prefix matching)
- * - contains `(` → pass through (let FTS5 raise a syntax error we surface as INVALID_QUERY)
- * - contains `-` → wrap in double quotes (otherwise FTS5 reads it as a column-restricted query)
- * - else → pass through
- */
 function maybeQuote(s: string): string {
   if (s.endsWith('*')) return s
   if (s.includes('(')) return s
@@ -56,115 +38,58 @@ export async function searchMessages(opts: SearchOptions): Promise<SearchResult>
   const trimmed = opts.query.trim()
   if (!trimmed) return { hits: [], total: 0, tookMs: 0 }
 
-  const target = (opts.db ?? defaultSqlite)
+  const target = opts.db ?? defaultSqlite
   const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100)
   const offset = Math.max(opts.offset ?? 0, 0)
 
-  if (opts.fallback === 'like') {
-    return runLikePath(target, trimmed, limit, offset, opts)
-  }
-  return runFtsPath(target, trimmed, limit, offset, opts)
-}
-
-function runFtsPath(
-  target: Database.Database,
-  q: string,
-  limit: number,
-  offset: number,
-  opts: SearchOptions,
-): SearchResult {
   const start = Date.now()
-  const ftsQuery = maybeQuote(q)
-  const stmt = target.prepare(`
-    SELECT
-      m.id AS messageId,
-      m.conversation_id AS conversationId,
-      m.role AS role,
-      m.agent_id AS agentId,
-      m.created_at AS createdAt,
-      snippet(messages_fts, 0, '<mark>', '</mark>', '…', 12) AS snippetHtml,
-      c.title AS conversationTitle,
-      a.name AS agentName,
-      a.avatar AS agentAvatar
+  const shortQuery = opts.fallback === 'like'
+  const filters = {
+    query: shortQuery ? trimmed : maybeQuote(trimmed),
+    conversationId: opts.conversationId ?? null,
+    role: opts.role ?? null,
+  }
+  const position = 'instr(lower(messages_fts.content), lower(@query))'
+  const matches = `
     FROM messages_fts
-    JOIN messages m      ON m.rowid = messages_fts.rowid
+    JOIN messages m ON m.rowid = messages_fts.rowid
     JOIN conversations c ON c.id = m.conversation_id
-    LEFT JOIN agents a   ON a.id = m.agent_id
-    WHERE messages_fts MATCH ?
-      AND (? IS NULL OR m.conversation_id = ?)
-      AND (? IS NULL OR m.role = ?)
-    ORDER BY bm25(messages_fts)
-    LIMIT ? OFFSET ?
-  `)
-  let rows: HitRow[]
+    LEFT JOIN agents a ON a.id = m.agent_id
+    WHERE ${shortQuery ? position + ' > 0' : 'messages_fts MATCH @query'}
+      AND (@conversationId IS NULL OR m.conversation_id = @conversationId)
+      AND (@role IS NULL OR m.role = @role)`
+  // Delimiters are private to this query so stored markup cannot create a highlight.
+  const marker = randomUUID()
+  const open = marker + 'start'
+  const close = marker + 'end'
+  const snippet = shortQuery
+    ? `substr(messages_fts.content, max(1, ${position} - 30), 80)`
+    : "snippet(messages_fts, 0, @open, @close, '…', 12)"
   try {
-    rows = stmt.all(
-      ftsQuery,
-      opts.conversationId ?? null, opts.conversationId ?? null,
-      opts.role ?? null, opts.role ?? null,
-      limit, offset,
-    ) as HitRow[]
+    return target.transaction(() => {
+      const rows = target.prepare(`
+        SELECT m.id AS messageId, m.conversation_id AS conversationId, m.role,
+          m.agent_id AS agentId, m.created_at AS createdAt, c.title AS conversationTitle,
+          a.name AS agentName, a.avatar AS agentAvatar, ${snippet} AS snippetHtml
+        ${matches}
+        ORDER BY ${shortQuery ? 'm.created_at DESC, m.rowid DESC' : 'bm25(messages_fts), m.rowid'}
+        LIMIT @limit OFFSET @offset`).all({ ...filters, open, close, limit, offset }) as SearchHit[]
+      const pageEndsResults = rows.length < limit && (offset === 0 || rows.length > 0)
+      const total = pageEndsResults
+        ? offset + rows.length
+        : target.prepare(`SELECT count(*) ${matches}`).pluck().get(filters) as number
+      const hits = rows.map(row => {
+        const text = escapeSnippetText(row.snippetHtml)
+        return { ...row, snippetHtml: shortQuery ? text : text.replaceAll(open, '<mark>').replaceAll(close, '</mark>') }
+      })
+      return { hits, total, tookMs: Date.now() - start }
+    })()
   } catch (err) {
-       if (err instanceof Error && (/(?:fts5|SQLITE_ERROR)/.test(err.message))) {
-      return { hits: [], total: 0, tookMs: 0, error: 'INVALID_QUERY' }
+    if (!shortQuery && err instanceof Error && /fts5|SQLITE_ERROR|unterminated string/.test(err.message)) {
+      return { hits: [], total: 0, tookMs: Date.now() - start, error: 'INVALID_QUERY' }
     }
     throw err
   }
-
-  let total = rows.length
-  if (rows.length === limit) {
-    const countRow = target.prepare(`
-      SELECT COUNT(*) AS n FROM messages_fts
-      JOIN messages m ON m.rowid = messages_fts.rowid
-      WHERE messages_fts MATCH ?
-        AND (? IS NULL OR m.conversation_id = ?)
-        AND (? IS NULL OR m.role = ?)
-    `).get(
-      ftsQuery,
-      opts.conversationId ?? null, opts.conversationId ?? null,
-      opts.role ?? null, opts.role ?? null,
-    ) as { n: number }
-    total = countRow.n
-  }
-
-  return { hits: rows.map(rowToHit), total, tookMs: Date.now() - start }
-}
-
-function runLikePath(
-  target: Database.Database,
-  q: string,
-  limit: number,
-  offset: number,
-  opts: SearchOptions,
-): SearchResult {
-  const start = Date.now()
-  const rows = target.prepare(`
-    SELECT
-      m.id AS messageId,
-      m.conversation_id AS conversationId,
-      m.role AS role,
-      m.agent_id AS agentId,
-      m.created_at AS createdAt,
-      substr(m.parts, max(1, instr(m.parts, ?) - 30), 80) AS snippetHtml,
-      c.title AS conversationTitle,
-      a.name AS agentName,
-      a.avatar AS agentAvatar
-    FROM messages m
-    JOIN conversations c ON c.id = m.conversation_id
-    LEFT JOIN agents a   ON a.id = m.agent_id
-    WHERE m.parts LIKE '%' || ? || '%'
-      AND (? IS NULL OR m.conversation_id = ?)
-      AND (? IS NULL OR m.role = ?)
-    ORDER BY m.created_at DESC
-    LIMIT ? OFFSET ?
-  `).all(
-    q, q,
-    opts.conversationId ?? null, opts.conversationId ?? null,
-    opts.role ?? null, opts.role ?? null,
-    limit, offset,
-  ) as HitRow[]
-
-  return { hits: rows.map(rowToHit), total: rows.length, tookMs: Date.now() - start }
 }
 
 export async function countSearchMatches(query: string): Promise<number> {

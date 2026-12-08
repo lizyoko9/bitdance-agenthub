@@ -513,6 +513,6 @@ export interface SearchHit {
   agentName: string | null
   agentAvatar: string | null
   createdAt: number
-  /** FTS5 path: contains <mark>...</mark> tags. LIKE path: plain text. */
+  /** Escaped message text; FTS5 wraps matches in <mark>...</mark>. */
   snippetHtml: string
 }

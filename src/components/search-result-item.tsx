@@ -20,6 +20,13 @@ export interface SearchResultItemProps {
   onClick: () => void
 }
 
+function snippetNodes(html: string) {
+  return html.split(/<mark>([\s\S]*?)<\/mark>/g).map((part, index) => {
+    const text = part.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
+    return index % 2 === 1 ? <mark key={index}>{text}</mark> : text
+  })
+}
+
 export function SearchResultItem({ hit, active, onClick }: SearchResultItemProps) {
   const sender = hit.role === 'user' ? '你' : hit.agentName ?? 'Agent'
 
@@ -54,12 +61,9 @@ export function SearchResultItem({ hit, active, onClick }: SearchResultItemProps
             {formatTime(hit.createdAt)}
           </span>
         </div>
-        <p
-          className="search-snippet mt-1 line-clamp-2 text-sm leading-relaxed text-muted-foreground"
-          // Safe: snippetHtml is from user's own message content (server-generated);
-          // <mark> tags are produced by FTS5 snippet() with controlled delimiters.
-          dangerouslySetInnerHTML={{ __html: hit.snippetHtml }}
-        />
+        <p className="search-snippet mt-1 line-clamp-2 text-sm leading-relaxed text-muted-foreground">
+          {snippetNodes(hit.snippetHtml)}
+        </p>
       </div>
 
       <CornerDownLeft
