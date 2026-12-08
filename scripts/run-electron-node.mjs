@@ -11,6 +11,7 @@
 
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { constants } from 'node:os'
 
 const require = createRequire(import.meta.url)
 
@@ -33,9 +34,6 @@ const child = spawn(electronPath, [scriptPath, ...args], {
 })
 
 child.on('exit', (code, signal) => {
-  if (signal) {
-    process.exit(0)
-  } else {
-    process.exit(code ?? 0)
-  }
+  const signalNumber = signal && constants.signals[signal]
+  process.exitCode = code ?? (signalNumber ? 128 + signalNumber : 1)
 })
