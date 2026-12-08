@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Custom agents SHALL support a generic OpenAI-compatible provider
 
 AgentHub SHALL allow `modelProvider='openai-compatible'` for agents whose `adapterName='custom'`.

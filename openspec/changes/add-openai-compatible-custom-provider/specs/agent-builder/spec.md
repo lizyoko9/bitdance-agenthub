@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Agent Builder SHALL expose OpenAI-compatible Custom endpoint settings
 
 The Agent Builder UI SHALL let users select `OpenAI-compatible` for Custom agents and enter a per-agent Chat Completions Base URL.

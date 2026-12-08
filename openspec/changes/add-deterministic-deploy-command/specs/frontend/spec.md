@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Slash deploy command SHALL use the deterministic deploy flow
 
 The chat composer MUST expose `/deploy` and route it to the same deterministic deployment flow as sending a deploy command.

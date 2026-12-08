@@ -29,7 +29,7 @@ AgentHub-managed file and shell tools MUST record per-run evidence that AgentRun
 
 ### Requirement: Child task reports SHALL include structured evidence
 
-`report_task_result` SHOULD accept structured file, command, and test evidence in addition to acceptance results and blockers.
+`report_task_result` MUST accept optional structured file, command, and test evidence in addition to acceptance results and blockers.
 
 #### Scenario: Child reports files and commands
 - **WHEN** a child run calls `report_task_result`

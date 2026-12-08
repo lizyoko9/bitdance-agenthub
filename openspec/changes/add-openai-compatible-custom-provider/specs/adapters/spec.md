@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: CustomAgentAdapter SHALL support per-agent OpenAI-compatible endpoints
 
 CustomAgentAdapter SHALL support `modelProvider='openai-compatible'` by calling the OpenAI SDK Chat Completions API with `baseURL` from the agent's `apiBaseUrl`.

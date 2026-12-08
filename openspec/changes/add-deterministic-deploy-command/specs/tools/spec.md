@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Chat deploy commands SHALL trigger deployment deterministically
 
 AgentHub MUST handle simple deploy commands without relying on an LLM tool call.

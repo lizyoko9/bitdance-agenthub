@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: write_artifact SHALL NOT accept agent-authored diff artifacts
 
 The `write_artifact` tool schema and LLM-facing description MUST expose only normal deliverable artifact types: `web_app`, `document`, `image`, and `ppt`.

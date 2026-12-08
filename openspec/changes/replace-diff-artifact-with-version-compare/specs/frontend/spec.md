@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Artifact preview SHALL support version comparison
 
 When an artifact has multiple versions, the preview panel MUST let users compare two versions and render deterministic read-only diffs for supported artifact types.

@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Artifact version diffs SHALL be generated from stored versions
 
 Artifact diffs MUST be derived from two stored artifact versions rather than authored as standalone agent-created patch artifacts.

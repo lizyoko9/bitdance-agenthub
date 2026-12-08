@@ -1,3 +1,5 @@
+## ADDED Requirements
+
 ### Requirement: Deploy Candidate Choices SHALL be structured message parts
 
 When a deploy command has more than one deployable artifact candidate, AgentHub MUST represent the choice as a structured message part instead of plain text.
