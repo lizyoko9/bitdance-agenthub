@@ -26,6 +26,7 @@ interface Agent {
   apiBaseUrl?: string           // per-agent 自定义 API endpoint；openai-compatible 必填；NULL 时 Claude Code 可走 app_settings.anthropicBaseUrl，Codex 走隔离 CODEX_HOME + SDK 默认 endpoint
 
   toolNames: string[]           // 该 Agent 可调用的工具，引用 Spec 07
+  isolatedProjectEdit?: boolean | null  // 单 Custom 的隔离项目编辑授权，NULL 沿用旧角色权限
 
   isBuiltin: boolean            // 内置（不可删；可改）
   isOrchestrator: boolean       // 标记为协调者；同会话最多 1 个

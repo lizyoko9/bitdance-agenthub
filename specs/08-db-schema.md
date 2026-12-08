@@ -35,6 +35,7 @@ agents {
   api_key         text              // 该 agent 单独的 key；NULL 走 env
   api_base_url    text              // 该 agent 单独的 endpoint；NULL 走 SDK 默认
   tool_names      text JSON         // string[]，引用 Spec 07
+  isolated_project_edit integer     // 可空布尔值。NULL 继承已有 bash + fs_write 配置
   skill_ids       text JSON         // string[]，引用 skills 表；默认 '[]'（Phase 2）
   is_builtin      int  bool default 0
   is_orchestrator int  bool default 0

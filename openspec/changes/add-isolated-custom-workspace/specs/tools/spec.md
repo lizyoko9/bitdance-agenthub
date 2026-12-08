@@ -75,7 +75,7 @@ AgentHub MUST derive the review from the sealed workspace and its initial baseli
 
 ### Requirement: The Bash-only profile SHALL be evaluated after workspace parity
 
-The default isolated tool profile SHALL retain both Bash and structured file tools while isolation and review are verified. The Bash-only comparison SHALL restrict only the model-facing and runtime tool set for isolated test runs. It MUST use the same workspace, model, limits and validators as the comparison profile and report actual delivery results, tool and model requests, truncation and duration.
+The internal comparison SHALL retain both Bash and structured file tools as a control for testing the default Bash-only isolated coding path. It MUST use the same workspace, model, limits and validators as the comparison profile and report actual delivery results, tool and model requests, truncation and duration. Production admission and correction follow `migrate-isolated-coding-to-bash`.
 
 #### Scenario: An isolated Bash-only run edits files successfully
 - **WHEN** the execution finishes and the workspace is sealed

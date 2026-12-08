@@ -15,6 +15,7 @@
 - 模型：custom 走 modelProvider + modelId；SDK adapter 走 modelId
 - 凭据：可选 apiKey / apiBaseUrl（per-agent override）
 - 能力：custom 走 toolNames（勾选）+ supportsVision；SDK adapter 使用各自内置工具集
+- 单 Custom 的「隔离项目编辑」独立控制副本内的 Bash。预设「仅隔离编码」只给普通会话保留提问和读取附件，项目读写与命令都在隔离副本中执行。旧角色未显式设置时沿用其既有 `bash` 与 `fs_write` 组合。
 
 Agent Studio 的模板市场首版是静态蓝图：模板用于生成可编辑 `AgentConfigDraft`，不会新增模板数据库表，也不会保存用户密钥。Skills、RAG、MCP 在首版模板详情中作为专业能力和依赖预览展示；真正持久化与运行时接线在后续阶段单独实现。
 
