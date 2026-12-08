@@ -29,7 +29,9 @@ export async function slidesToPptxBuffer(
   content: PptContent,
   fallbackTitle: string,
 ): Promise<Uint8Array> {
-  const PptxGenJS = (await import('pptxgenjs')).default
+  // Electron 33 loads the package's CommonJS export; its ESM entry is an unmarked .js file.
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const PptxGenJS: typeof import('pptxgenjs').default = require('pptxgenjs')
   const pptx = new PptxGenJS()
   const deck = normalizePptDeck(content)
   const t = resolvePptTheme(deck.theme)
