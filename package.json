@@ -104,13 +104,19 @@
     ],
     "files": [
       "dist-electron/**",
-      ".next/standalone/**",
-      "!.next/standalone/release/**",
-      "!.next/standalone/.agenthub-data/**",
-      "!.next/standalone/apps/**",
+      "!node_modules/**",
+      ".next/standalone/server.js",
+      ".next/standalone/package.json",
+      ".next/standalone/.next/**",
+      ".next/standalone/node_modules/**",
+      ".next/standalone/public/**",
+      ".next/standalone/scripts/agenthub-codex-mcp.mjs",
+      "LICENSE",
       "package.json"
     ],
     "npmRebuild": false,
+    "afterPack": "./scripts/electron-dmg.mjs",
+    "artifactBuildCompleted": "./scripts/electron-dmg.mjs",
     "mac": {
       "category": "public.app-category.developer-tools",
       "target": [

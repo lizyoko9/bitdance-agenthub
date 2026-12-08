@@ -165,9 +165,9 @@ async function findWorkspaceDeployCandidate(
   const cwd = getEffectiveCwd(workspace)
   for (const relPath of WORKSPACE_DEPLOY_CANDIDATES) {
     const absPath = path.resolve(cwd, relPath)
-    const stat = statSync(absPath, { throwIfNoEntry: false })
+    const stat = statSync(/* turbopackIgnore: true */ absPath, { throwIfNoEntry: false })
     if (!stat?.isDirectory()) continue
-    if (!existsSync(path.join(absPath, 'index.html'))) continue
+    if (!existsSync(/* turbopackIgnore: true */ path.join(absPath, 'index.html'))) continue
     return { path: relPath, title: `Workspace ${relPath}` }
   }
   return null

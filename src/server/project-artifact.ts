@@ -43,7 +43,10 @@ export async function zipProjectFromWorkspace(
     const abs = path.resolve(workspaceRoot, rel)
     if (!isPathWithin(abs, workspaceRoot)) continue
     try {
-      if (statSync(abs).isFile()) zip.file(rel, readFileSync(abs))
+      // The files belong to the user's workspace and are supplied at export time.
+      if (statSync(/* turbopackIgnore: true */ abs).isFile()) {
+        zip.file(rel, readFileSync(/* turbopackIgnore: true */ abs))
+      }
     } catch {
       // The live workspace may have changed since the artifact was created.
     }
