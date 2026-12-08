@@ -2,21 +2,22 @@ import { accessSync, constants, mkdirSync, statSync } from 'node:fs'
 import { rm as fsRm } from 'node:fs/promises'
 import path from 'node:path'
 
-import { and, desc, eq, gt, gte, inArray, or } from 'drizzle-orm'
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 
 import { db, schema } from '@/db/client'
-import type { ConversationWithMeta, MessageRow } from '@/db/schema'
+import type { ConversationRow, ConversationWithMeta, MessageRow } from '@/db/schema'
 import { PIN_LIMIT_PER_CONVERSATION } from '@/shared/constants'
 import type { MessagePart } from '@/shared/types'
 
 import { clearClaudeCodeSession, clearCodexSession } from './adapters/session-store'
-import { assertDeliveryRevisionEligible } from './delivery-validation-service'
+import { assertDeliveryRevisionEligible, DeliveryValidationError } from './delivery-validation-service'
 import {
   handleDeployCommand,
   parseDeployCommand,
   type DeployCommandResult,
 } from './deploy-command-service'
 import { eventBus } from './event-bus'
+import type { IsolatedToolProfile } from './isolated-workspace-types'
 import { flushAllMessageParts } from './message-parts-flusher'
 import {
   newConversationId,
@@ -25,6 +26,7 @@ import {
 } from './ids'
 import { pendingDispatchPlans } from './pending-dispatch-plans'
 import { IS_WINDOWS } from './platform'
+import { maintainStableMemoryFromUserMessage } from './stable-memory-service'
 import { deleteBashOutputArchives } from './tools/bash-output-archive'
 import { isPathSafe } from './workspace-utils'
 
@@ -356,6 +358,10 @@ export async function clearConversationHistory(
     tx.delete(schema.deliveryValidationRevisions)
       .where(eq(schema.deliveryValidationRevisions.conversationId, conversationId))
       .run()
+    tx.delete(schema.stableMemoryRevisions).where(and(
+      eq(schema.stableMemoryRevisions.conversationId, conversationId),
+      isNotNull(schema.stableMemoryRevisions.automaticFactKey),
+    )).run()
     tx.delete(schema.messages).where(eq(schema.messages.conversationId, conversationId)).run()
     tx.delete(schema.agentRuns)
       .where(eq(schema.agentRuns.conversationId, conversationId))
@@ -554,6 +560,7 @@ export interface SendMessageArgs {
   parentMessageId?: string
   attachmentIds?: string[]
   deliveryValidationRevisionId?: string
+  isolatedWorkspace?: true
 }
 
 export interface SendMessageResult {
@@ -569,20 +576,75 @@ function requireFormalDeliveryProducer(conversationId: string, revisionId: strin
     agentIds: schema.conversations.agentIds,
   }).from(schema.conversations).where(eq(schema.conversations.id, conversationId)).get()
   if (conversation?.mode !== 'single' || conversation.agentIds.length !== 1) {
-    throw new Error('完成时自动验收仅适用于单 Agent 会话')
+    throw new DeliveryValidationError('完成时自动验收仅适用于单 Agent 会话')
   }
 
   const [agentId] = conversation.agentIds
   const producer = db.select({ isOrchestrator: schema.agents.isOrchestrator })
     .from(schema.agents).where(eq(schema.agents.id, agentId)).get()
   if (!producer || producer.isOrchestrator) {
-    throw new Error('完成时自动验收需要一个普通 Agent 执行交付')
+    throw new DeliveryValidationError('完成时自动验收需要一个普通 Agent 执行交付')
   }
   assertDeliveryRevisionEligible(conversationId, revisionId)
   return agentId
 }
 
-export async function sendMessage(args: SendMessageArgs): Promise<SendMessageResult> {
+function reusableDeliveryRevision(conv: ConversationRow, args: SendMessageArgs): string | undefined {
+  if (conv.mode !== 'single' || conv.agentIds.length !== 1 || args.isolatedWorkspace
+    || args.parentMessageId || args.attachmentIds?.length || args.mentionedAgentIds?.length
+    || !args.content.trim() || parseDeployCommand(args.content)) return
+
+  const messages = schema.messages
+  const candidates = db.selectDistinct({ id: messages.deliveryValidationRevisionId }).from(messages).where(and(
+    eq(messages.conversationId, conv.id),
+    eq(messages.role, 'user'),
+    eq(messages.status, 'complete'),
+    isNotNull(messages.deliveryValidationRevisionId),
+    isNull(messages.parentMessageId),
+    sql`json_array_length(${messages.mentionedAgentIds}) = 0
+      and json_array_length(${messages.parts}) = 1
+      and json_extract(${messages.parts}, '$[0].type') = 'text'
+      and json_extract(${messages.parts}, '$[0].content') = ${args.content}`,
+  )).limit(17).all()
+  if (!candidates.length || candidates.length > 16) return
+
+  const [agentId] = conv.agentIds
+  const producer = db.select({ adapterName: schema.agents.adapterName, isOrchestrator: schema.agents.isOrchestrator })
+    .from(schema.agents).where(eq(schema.agents.id, agentId)).get()
+  if (producer?.adapterName !== 'custom' || producer.isOrchestrator) return
+
+  let reusable: string | undefined
+  for (const { id } of candidates) {
+    if (!id) continue
+    try {
+      assertDeliveryRevisionEligible(conv.id, id)
+    } catch (error) {
+      if (error instanceof DeliveryValidationError) continue
+      throw error
+    }
+    if (reusable) return
+    reusable = id
+  }
+  return reusable
+}
+
+function updateMemoryFromAcceptedMessage(conversationId: string, messageId: string): void {
+  try {
+    maintainStableMemoryFromUserMessage(conversationId, messageId)
+  } catch {
+    console.warn('[conversation-service] could not update conversation memory')
+  }
+}
+
+/** The experimental tool profile is selected by a trusted server caller. */
+export async function sendMessage(
+  args: SendMessageArgs,
+  options: { isolatedToolProfile?: IsolatedToolProfile } = {},
+): Promise<SendMessageResult> {
+  const { isolatedToolProfile } = options
+  if (isolatedToolProfile !== undefined && (isolatedToolProfile !== 'bash-only' || !args.isolatedWorkspace)) {
+    throw new Error('实验工具集仅适用于隔离任务')
+  }
   const conv = await db.query.conversations.findFirst({
     where: eq(schema.conversations.id, args.conversationId),
   })
@@ -590,11 +652,12 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
     throw new Error(`Conversation not found: ${args.conversationId}`)
   }
 
-  const revisionId = args.deliveryValidationRevisionId
+  let revisionId = args.deliveryValidationRevisionId ?? reusableDeliveryRevision(conv, args)
   if (revisionId !== undefined && parseDeployCommand(args.content)) {
     throw new Error('部署指令不能同时绑定交付验收规则')
   }
 
+  const isolated = args.isolatedWorkspace ? await prepareIsolatedRequest(conv, args) : undefined
   const now = Date.now()
   const messageId = newMessageId()
   const parts: MessagePart[] = []
@@ -630,7 +693,15 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
   }
 
   const formalRunner = revisionId === undefined ? undefined : (await getAgentRunner()).AgentRunner
-  const formalProducer = revisionId === undefined ? undefined : requireFormalDeliveryProducer(conv.id, revisionId)
+  let formalProducer: string | undefined
+  if (revisionId !== undefined) {
+    try {
+      formalProducer = requireFormalDeliveryProducer(conv.id, revisionId)
+    } catch (error) {
+      if (args.deliveryValidationRevisionId !== undefined || !(error instanceof DeliveryValidationError)) throw error
+      revisionId = undefined
+    }
+  }
   db.insert(schema.messages).values({
     id: messageId,
     conversationId: args.conversationId,
@@ -640,6 +711,7 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
     mentionedAgentIds: args.mentionedAgentIds ?? [],
     parentMessageId: args.parentMessageId ?? null,
     deliveryValidationRevisionId: revisionId ?? null,
+    isolatedWorkspaceBinding: isolated?.binding ?? null,
     createdAt: now,
   }).run()
 
@@ -670,7 +742,22 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
     },
   })
 
+  if (isolated) {
+    const { AgentRunner } = await getAgentRunner()
+    const { runId } = AgentRunner.run({
+      agentId: isolated.agentId,
+      conversationId: args.conversationId,
+      triggerMessageId: messageId,
+      isolatedWorkspaceBinding: isolated.binding,
+      ...(isolatedToolProfile ? { isolatedToolProfile } : {}),
+    })
+    return { messageId, runIds: [runId] }
+  }
+
   if (formalRunner && formalProducer && revisionId !== undefined) {
+    const producer = db.select({ adapterName: schema.agents.adapterName }).from(schema.agents)
+      .where(eq(schema.agents.id, formalProducer)).get()
+    if (producer?.adapterName === 'custom') updateMemoryFromAcceptedMessage(conv.id, messageId)
     const { runId } = formalRunner.run({
       agentId: formalProducer,
       conversationId: args.conversationId,
@@ -701,6 +788,9 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
     where: (a, { inArray }) => inArray(a.id, conv.agentIds),
   })
   const responders = decideResponders(conv, args.mentionedAgentIds ?? [], agentsInConv)
+  if (!args.parentMessageId && agentsInConv.some((agent) =>
+    responders.includes(agent.id) && agent.adapterName === 'custom' && !agent.isOrchestrator,
+  )) updateMemoryFromAcceptedMessage(conv.id, messageId)
 
   const runIds: string[] = []
   const { AgentRunner } = await getAgentRunner()
@@ -714,6 +804,30 @@ export async function sendMessage(args: SendMessageArgs): Promise<SendMessageRes
   }
 
   return { messageId, runIds }
+}
+
+async function prepareIsolatedRequest(conv: ConversationRow, args: SendMessageArgs) {
+  if (conv.mode !== 'single' || conv.agentIds.length !== 1 || !args.content.trim()
+    || args.deliveryValidationRevisionId || args.parentMessageId || args.mentionedAgentIds?.length
+    || args.attachmentIds?.length || parseDeployCommand(args.content)) {
+    throw new Error('隔离任务需要在单 Custom Agent 会话中直接发送文本任务')
+  }
+
+  const [agentId] = conv.agentIds
+  const agent = await db.query.agents.findFirst({ where: eq(schema.agents.id, agentId) })
+  if (agent?.adapterName !== 'custom' || agent.isOrchestrator || !agent.modelId || !agent.modelProvider) {
+    throw new Error('隔离任务需要已配置模型的普通 Custom Agent')
+  }
+  const workspace = await db.query.workspaces.findFirst({
+    where: eq(schema.workspaces.conversationId, conv.id),
+  })
+  if (!workspace) throw new Error('隔离任务需要绑定一个本地项目')
+
+  const { bindIsolatedWorkspace } = await import('./isolated-workspace-session')
+  const { verifyIsolatedWorkerAvailable } = await import('./isolated-worker')
+  const binding = await bindIsolatedWorkspace(workspace)
+  await verifyIsolatedWorkerAvailable()
+  return { binding, agentId }
 }
 
 /**
@@ -938,14 +1052,16 @@ export async function regenerateLatestResponse(
     orderBy: [desc(schema.messages.createdAt), desc(schema.messages.id)],
   })
   if (!latestUser) throw new Error('No user message to regenerate from')
+  if (latestUser.isolatedWorkspaceBinding) throw new Error('请发送一个新的隔离任务以重新执行')
 
   const revisionId = latestUser.deliveryValidationRevisionId
   const formalRunner = revisionId == null ? undefined : (await getAgentRunner()).AgentRunner
   if (revisionId != null) requireFormalDeliveryProducer(conversationId, revisionId)
 
-  const afterRequest = gt(schema.agentRuns.startedAt, latestUser.createdAt)
-  const replacedRun = revisionId == null ? afterRequest
-    : or(afterRequest, eq(schema.agentRuns.triggerMessageId, latestUser.id))
+  const replacedRun = or(
+    gt(schema.agentRuns.startedAt, latestUser.createdAt),
+    eq(schema.agentRuns.triggerMessageId, latestUser.id),
+  )
 
   // abort 任何还在跑的 run（不一定有）
   const runsToAbort = await db.query.agentRuns.findMany({
@@ -968,7 +1084,7 @@ export async function regenerateLatestResponse(
 
   // 删除 latestUser 之后的所有 message（保留 latestUser 本身）
   const afterRequestMessage = gt(schema.messages.createdAt, latestUser.createdAt)
-  const replacedMessage = revisionId != null && runIds.length > 0
+  const replacedMessage = runIds.length > 0
     ? or(afterRequestMessage, inArray(schema.messages.runId, runIds))
     : afterRequestMessage
   const messagesToDelete = await db.query.messages.findMany({
@@ -1079,6 +1195,7 @@ export async function editAndResendLatestUserMessage(
   })
   if (!original) throw new Error(`Message not found: ${messageId}`)
   if (original.role !== 'user') throw new Error('Only user messages can be edited')
+  if (original.isolatedWorkspaceBinding) throw new Error('请发送一个新的隔离任务以修改任务内容')
 
   // 从原 message 提取附件 id（image_attachment + file_attachment）
   const attachmentIds: string[] = []

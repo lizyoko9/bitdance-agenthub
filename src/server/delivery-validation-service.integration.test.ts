@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { eq } from 'drizzle-orm'
@@ -8,7 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DeliveryCatalog, DeliveryPlanView, DeliveryReceiptView } from '@/shared/delivery-validation'
 import type { StreamEvent } from '@/shared/types'
 
-const captureHook = vi.hoisted(() => ({ after: undefined as (() => void) | undefined }))
+const captureHook = vi.hoisted(() => ({
+  after: undefined as (() => void) | undefined,
+  afterFile: undefined as (() => void) | undefined,
+}))
 vi.mock('./delivery-validation-snapshot', async (importOriginal) => {
   const original = await importOriginal<typeof import('./delivery-validation-snapshot')>()
   return {
@@ -16,6 +20,11 @@ vi.mock('./delivery-validation-snapshot', async (importOriginal) => {
     captureDeliverySnapshots: async (...args: Parameters<typeof original.captureDeliverySnapshots>) => {
       const snapshots = await original.captureDeliverySnapshots(...args)
       captureHook.after?.()
+      return snapshots
+    },
+    captureDeliverySnapshotsWithRoot: async (...args: Parameters<typeof original.captureDeliverySnapshotsWithRoot>) => {
+      const snapshots = await original.captureDeliverySnapshotsWithRoot(...args)
+      captureHook.afterFile?.()
       return snapshots
     },
   }
@@ -97,6 +106,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   captureHook.after = undefined
+  captureHook.afterFile = undefined
   closeDatabase()
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
@@ -158,13 +168,13 @@ function writeFiles(directory: string, report: string) {
   writeFileSync(path.join(directory, 'totals.json'), '{"deleted":1,"kept":1}')
 }
 
-async function sendFormal(conversationId: string, revisionId?: string) {
+async function sendFormal(conversationId: string, revisionId?: string, content = 'Please write the final report.') {
   const messages = await import('@/app/api/conversations/[id]/messages/route')
   const response = await messages.POST(new NextRequest('http://localhost/api/conversations/' + conversationId + '/messages', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      content: 'Please write the final report.',
+      content,
       ...(revisionId ? { deliveryValidationRevisionId: revisionId } : {}),
     }),
   }), { params: Promise.resolve({ id: conversationId }) })
@@ -179,6 +189,11 @@ async function terminalRun(runId: string) {
     if (!run || !['complete', 'failed', 'aborted'].includes(run.status)) throw new Error('Run is not terminal')
     return run
   })
+}
+
+function fileDeliveryChecks(runId: string) {
+  return client.db.select().from(client.schema.messages).where(eq(client.schema.messages.runId, runId))
+    .all().flatMap(({ parts }) => parts).find((part) => part.type === 'file_delivery_checks')?.checks
 }
 
 describe('reusable delivery validation through the conversation API', () => {
@@ -291,6 +306,351 @@ describe('reusable delivery validation through the conversation API', () => {
 })
 
 describe('Hub automatic delivery acceptance', () => {
+  it.each([
+    { name: 'leaves a stale report untouched', next: undefined, status: 'fail', change: 'unchanged', contentStatus: 'fail' },
+    { name: 'writes a valid JSON file with the wrong week', next: '2026-W49', status: 'fail', change: 'changed', contentStatus: 'fail' },
+    { name: 'writes the requested week', next: '2026-W48', status: 'pass', change: 'changed', contentStatus: 'pass' },
+  ])('$name', async ({ next, status, change, contentStatus }) => {
+    const { conversationId, workspace } = await setup()
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    const original = '{"week":"2026-W47","rows":[]}'
+    const absolutePath = path.join(workspace.rootPath, 'report.json')
+    writeFileSync(absolutePath, original)
+    if (next) fetchMock.mockResolvedValueOnce(reportWrite(JSON.stringify({ week: next, rows: [] })))
+    fetchMock.mockResolvedValueOnce(responseWithCandidate('本周报告已生成。'))
+
+    const runId = await sendFormal(conversationId, undefined,
+      '请更新 report.json，week 必须等于 "2026-W48"，rows 必须是数组。')
+    const run = await terminalRun(runId)
+    expect(run.status).toBe('complete')
+    expect(run.deliveryAcceptance).toBeNull()
+    expect(fileDeliveryChecks(runId)).toEqual([
+      expect.objectContaining({
+        path: 'report.json',
+        status,
+        formatStatus: 'pass',
+        sha256: createHash('sha256').update(readFileSync(absolutePath)).digest('hex'),
+        evidence: {
+          intent: 'update',
+          change,
+          write: next ? 'verified' : 'unverified',
+          beforeSha256: createHash('sha256').update(original).digest('hex'),
+        },
+        requirements: [
+          expect.objectContaining({ location: '$.week', status: contentStatus }),
+          expect.objectContaining({ location: '$.rows', status: 'pass' }),
+        ],
+      }),
+    ])
+    expect(fetchMock).toHaveBeenCalledTimes(next === '2026-W49' ? 3 : next ? 2 : 1)
+  })
+
+  it('corrects a failed draft once and permits only one write to the named file', async () => {
+    vi.stubEnv('AGENTHUB_CUSTOM_CONTEXT_BUDGET', 'on')
+    const { conversationId, workspace } = await setup()
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    const valid = '{"week":"2026-W48"}'
+    const writes = [
+      { path: 'other.json', content: valid },
+      { path: 'report.json', content: valid },
+      { path: 'report.json', content: '{}' },
+    ]
+    fetchMock.mockResolvedValueOnce(reportWrite('{"week":"2026-W47"}'))
+      .mockResolvedValueOnce(responseWithCandidate('Report written.'))
+      .mockImplementationOnce(async (_url, init) => {
+        const repairRequest = JSON.parse(String(init?.body))
+        expect(repairRequest.tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['fs_write'])
+        expect(repairRequest.messages.at(-1).content).toContain('交付检查发现')
+        return completionResponse({ tool_calls: writes.map((write, index) => ({
+          index, id: `correction-${index}`, type: 'function',
+          function: { name: 'fs_write', arguments: JSON.stringify(write) },
+        })) }, 'tool_calls')
+      })
+
+    const runId = await sendFormal(conversationId, undefined, '请生成 report.json，week 必须等于 "2026-W48"。')
+    expect((await terminalRun(runId)).status).toBe('complete')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fileDeliveryChecks(runId)).toEqual([
+      expect.objectContaining({ status: 'pass', sha256: createHash('sha256').update(valid).digest('hex') }),
+    ])
+    expect(readFileSync(path.join(workspace.rootPath, 'report.json'), 'utf8')).toBe(valid)
+    expect(existsSync(path.join(workspace.rootPath, 'other.json'))).toBe(false)
+  })
+
+  it('leaves a newer external edit intact when a correction response arrives', async () => {
+    const { conversationId, workspace } = await setup()
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    const external = '{"week":"2026-W48","source":"external"}'
+    const absolutePath = path.join(workspace.rootPath, 'report.json')
+    fetchMock.mockResolvedValueOnce(reportWrite('{"week":"2026-W47"}'))
+      .mockResolvedValueOnce(responseWithCandidate('Report written.'))
+      .mockImplementationOnce(async () => {
+        writeFileSync(absolutePath, external)
+        return reportWrite('{"week":"2026-W48"}')
+      })
+    const runId = await sendFormal(conversationId, undefined, '请生成 report.json，week 必须等于 "2026-W48"。')
+    expect((await terminalRun(runId)).status).toBe('complete')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(readFileSync(absolutePath, 'utf8')).toBe(external)
+    expect(fileDeliveryChecks(runId)).toEqual([
+      expect.objectContaining({ status: 'unverified', evidence: expect.objectContaining({ write: 'unverified' }) }),
+    ])
+  })
+
+  it('reports external changes without certifying the writer and verifies existing content when requested', async () => {
+    const { conversationId, workspace } = await setup()
+    const file = path.join(workspace.rootPath, 'report.json')
+    writeFileSync(file, '{"week":"2026-W47"}')
+    fetchMock.mockImplementationOnce(async () => {
+      writeFileSync(file, '{"week":"2026-W48"}')
+      return responseWithCandidate('The file changed.')
+    })
+    fetchMock.mockResolvedValueOnce(responseWithCandidate('Checked.'))
+
+    const changed = await sendFormal(conversationId, undefined, '请更新 report.json，week 必须等于 "2026-W48"。')
+    await terminalRun(changed)
+    expect(fileDeliveryChecks(changed)).toEqual([expect.objectContaining({
+      status: 'unverified', formatStatus: 'pass',
+      evidence: expect.objectContaining({ change: 'changed', write: 'unverified' }),
+      requirements: [expect.objectContaining({ status: 'pass' })],
+    })])
+
+    const verification = await sendFormal(conversationId, undefined, '请校验 report.json，week 必须等于 "2026-W48"。')
+    await terminalRun(verification)
+    expect(fileDeliveryChecks(verification)).toEqual([expect.objectContaining({
+      status: 'pass', evidence: { intent: 'verify', change: 'not_required', write: 'not_required' },
+      requirements: [expect.objectContaining({ status: 'pass' })],
+    })])
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('retains a source-data requirement stated before the output path', async () => {
+    const { conversationId } = await setup()
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    fetchMock.mockResolvedValueOnce(reportWrite('{"week":"2026-W48"}'))
+      .mockResolvedValueOnce(responseWithCandidate('Done.'))
+
+    const runId = await sendFormal(conversationId, undefined,
+      '请把本周数据保存到 report.json，week 必须等于 "2026-W48"。')
+    expect((await terminalRun(runId)).status).toBe('complete')
+    expect(fileDeliveryChecks(runId)).toEqual([expect.objectContaining({
+      status: 'unverified',
+      evidence: expect.objectContaining({ change: 'created', write: 'verified' }),
+      requirements: expect.arrayContaining([
+        expect.objectContaining({ requirement: expect.stringContaining('本周数据'), status: 'unverified' }),
+        expect.objectContaining({ location: '$.week', status: 'pass' }),
+      ]),
+    })])
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('discards the provisional file receipt when the Run is cancelled during its completion read', async () => {
+    const { conversationId, workspace } = await setup()
+    writeFileSync(path.join(workspace.rootPath, 'report.json'), '{}')
+    const { AgentRunner } = await import('./agent-runner')
+    fetchMock.mockResolvedValueOnce(responseWithCandidate('Done.'))
+    captureHook.afterFile = () => {
+      if (fetchMock.mock.calls.length === 0) return
+      captureHook.afterFile = undefined
+      const active = client.db.select().from(client.schema.agentRuns)
+        .where(eq(client.schema.agentRuns.status, 'running')).get()
+      if (active) AgentRunner.abort(active.id)
+    }
+    const runId = await sendFormal(conversationId, undefined, '请更新 report.json')
+    expect((await terminalRun(runId)).status).toBe('aborted')
+    expect(fileDeliveryChecks(runId)).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('reuses an exact and uniquely eligible formal binding without asking the user to select it again', async () => {
+    const { conversationId, draft, workspace } = await setup()
+    const active = await activate(conversationId, draft)
+    writeFiles(workspace.rootPath, '{"s1":"ABC","s2":null}')
+    fetchMock.mockResolvedValueOnce(responseWithCandidate('First report.'))
+      .mockResolvedValueOnce(responseWithCandidate('Repeated request.'))
+      .mockResolvedValueOnce(responseWithCandidate('Ordinary conversation.'))
+
+    const original = await terminalRun(await sendFormal(conversationId, active.id))
+    const repeated = await terminalRun(await sendFormal(conversationId))
+    expect(repeated.deliveryAcceptance).toMatchObject({ revisionId: active.id, status: 'pass' })
+    expect(repeated.deliveryAcceptance?.receiptId).not.toBe(original.deliveryAcceptance?.receiptId)
+    const unbound = await terminalRun(await sendFormal(conversationId, undefined, 'What did the final report cover?'))
+    expect(unbound.deliveryAcceptance).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+  })
+
+  it('fails an explicit formal update for stale bytes and passes read-only verification of the same snapshot', async () => {
+    const { conversationId, draft, workspace } = await setup()
+    const active = await activate(conversationId, draft)
+    writeFiles(workspace.rootPath, '{"s1":"ABC","s2":null}')
+    fetchMock.mockResolvedValueOnce(responseWithCandidate('Already done.'))
+      .mockResolvedValueOnce(responseWithCandidate('Report checked.'))
+
+    const stale = await terminalRun(await sendFormal(conversationId, active.id, 'Update `report.json`.'))
+    expect(stale).toMatchObject({ status: 'complete', deliveryAcceptance: { status: 'fail' } })
+    expect(stale.deliveryAcceptance?.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ruleId: 'report_shape', status: 'pass' }),
+      expect.objectContaining({ ruleId: 'run:production', location: 'report.json', status: 'fail' }),
+    ]))
+    const verification = await terminalRun(await sendFormal(conversationId, active.id, 'Verify `report.json`.'))
+    expect(verification.deliveryAcceptance?.status).toBe('pass')
+    expect(verification.deliveryAcceptance?.checks?.some(check => check.ruleId === 'run:production')).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('requires the final formal snapshot to match the current run write and leaves unchanged rule inputs read-only', async () => {
+    const { conversationId, draft, workspace } = await setup()
+    const active = await activate(conversationId, draft)
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    const outputPath = path.join(workspace.rootPath, 'report.json')
+    writeFiles(workspace.rootPath, '{"s1":"OLD","s2":null}')
+    const written = '{"s1":"NEW","s2":null}'
+    fetchMock.mockResolvedValueOnce(reportWrite(written))
+      .mockResolvedValueOnce(responseWithCandidate('Report updated.'))
+      .mockResolvedValueOnce(reportWrite('{"s1":"NEXT","s2":null}'))
+      .mockImplementationOnce(async () => {
+        writeFileSync(outputPath, '{"s1":"EXTERNAL","s2":null}')
+        return responseWithCandidate('Report updated.')
+      })
+
+    const updated = await terminalRun(await sendFormal(conversationId, active.id, 'Update `report.json`.'))
+    const replaced = await terminalRun(await sendFormal(conversationId, active.id, 'Update `report.json`.'))
+    expect([updated.deliveryAcceptance?.status, replaced.deliveryAcceptance?.status]).toEqual(['pass', 'unverified'])
+    expect(updated.deliveryAcceptance?.checks?.filter(check => check.ruleId === 'run:production')).toEqual([
+      expect.objectContaining({ location: 'report.json', status: 'pass' }),
+    ])
+    const receipt = client.db.select().from(client.schema.deliveryValidationReceipts)
+      .where(eq(client.schema.deliveryValidationReceipts.id, updated.deliveryAcceptance!.receiptId!)).get()
+    expect(receipt?.result.inputs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'report.json', sha256: createHash('sha256').update(written).digest('hex') }),
+    ]))
+
+    expect(replaced.deliveryAcceptance?.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ruleId: 'run:production', location: 'report.json', status: 'unverified' }),
+    ]))
+    expect(fetchMock).toHaveBeenCalledTimes(5)
+  })
+
+  it('does not certify an explicit output omitted from the formal rule inputs', async () => {
+    const { conversationId, draft, workspace } = await setup()
+    const active = await activate(conversationId, draft)
+    writeFiles(workspace.rootPath, '{"s1":"ABC","s2":null}')
+    fetchMock.mockResolvedValueOnce(responseWithCandidate('Done.'))
+
+    const run = await terminalRun(await sendFormal(conversationId, active.id, 'Create `other.json`.'))
+    expect(run.deliveryAcceptance?.status).toBe('unverified')
+    expect(run.deliveryAcceptance?.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ruleId: 'run:production', location: 'other.json', status: 'unverified' }),
+    ]))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not evaluate explicit formal production on a workspace root replaced during the run', async () => {
+    const { conversationId, draft, workspace } = await setup()
+    const active = await activate(conversationId, draft)
+    writeFiles(workspace.rootPath, '{"s1":"ABC","s2":null}')
+    fetchMock.mockImplementationOnce(async () => {
+      renameSync(workspace.rootPath, workspace.rootPath + '-original')
+      mkdirSync(workspace.rootPath)
+      writeFiles(workspace.rootPath, '{"s1":{"wrong":true},"s2":null}')
+      return responseWithCandidate('Done.')
+    })
+
+    const run = await terminalRun(await sendFormal(conversationId, active.id, 'Update `report.json`.'))
+    expect(run.deliveryAcceptance?.status).toBe('unverified')
+    expect(run.deliveryAcceptance?.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ruleId: 'report_shape', status: 'unverified' }),
+      expect.objectContaining({ ruleId: 'run:production', status: 'unverified', location: 'report.json' }),
+    ]))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('publishes a file check for the last write in a plain chat turn', async () => {
+    const { conversationId } = await setup()
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    fetchMock.mockResolvedValueOnce(reportWrite('{'))
+      .mockResolvedValueOnce(responseWithCandidate('Report written.'))
+      .mockResolvedValueOnce(responseWithCandidate('Correction was unavailable.'))
+      .mockResolvedValueOnce(reportWrite('{"s1":"ABC"}'))
+      .mockResolvedValueOnce(responseWithCandidate('Report corrected.'))
+      .mockResolvedValueOnce(responseWithCandidate('Report inspected again.'))
+      .mockResolvedValueOnce(responseWithCandidate('Ordinary discussion.'))
+
+    let previousRunId: string | undefined
+    for (const status of ['fail', 'pass'] as const) {
+      const runId = await sendFormal(conversationId, undefined, '请生成 report.json')
+      const run = await terminalRun(runId)
+      const system = client.db.select().from(client.schema.messages).where(eq(client.schema.messages.runId, runId))
+        .all().find((message) => message.role === 'system')
+      expect(run.status).toBe('complete')
+      expect(run.deliveryAcceptance).toBeNull()
+      expect(system).toMatchObject({
+        parentMessageId: run.triggerMessageId,
+        parts: [{ type: 'file_delivery_checks', checks: [
+          expect.objectContaining({ path: 'report.json', format: 'json', status, sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }),
+        ] }],
+      })
+      previousRunId = runId
+    }
+    const lastRun = client.db.select().from(client.schema.agentRuns)
+      .where(eq(client.schema.agentRuns.id, previousRunId!)).get()!
+    const trigger = client.db.select().from(client.schema.messages)
+      .where(eq(client.schema.messages.id, lastRun.triggerMessageId!)).get()!
+    client.db.update(client.schema.agentRuns).set({ startedAt: trigger.createdAt })
+      .where(eq(client.schema.agentRuns.id, lastRun.id)).run()
+    const { regenerateLatestResponse } = await import('./conversation-service')
+    const regenerated = await regenerateLatestResponse(conversationId)
+    expect((await terminalRun(regenerated.runIds[0])).status).toBe('complete')
+    expect(client.db.select().from(client.schema.messages).where(eq(client.schema.messages.runId, lastRun.id)).all()).toEqual([])
+    expect(fileDeliveryChecks(regenerated.runIds[0])).toEqual([expect.objectContaining({
+      status: 'fail', formatStatus: 'pass',
+      evidence: expect.objectContaining({ change: 'unchanged', write: 'unverified' }),
+    })])
+
+    const ordinaryId = await sendFormal(conversationId, undefined, '解释一下 report.json 里面的字段')
+    await terminalRun(ordinaryId)
+    expect(client.db.select().from(client.schema.messages).where(eq(client.schema.messages.runId, ordinaryId))
+      .all().some((message) => message.role === 'system')).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(7)
+  })
+
+  it('sends the latest standing fact from ordinary chat without a second model request', async () => {
+    vi.stubEnv('AGENTHUB_CUSTOM_CONTEXT_TRACE', 'on')
+    const { conversationId } = await setup()
+    fetchMock.mockImplementation(async () => responseWithCandidate('Acknowledged.'))
+    const oldPath = 'reports/weekly.md'
+    const newPath = 'deliverables/weekly.md'
+    let factId: string | undefined
+    for (const [index, value] of [oldPath, newPath].entries()) {
+      const runId = await sendFormal(conversationId, undefined,
+        `以后周报交付路径${index === 0 ? '用' : '改为'} ${value}`,
+      )
+      const run = await terminalRun(runId)
+      const projection = client.db.select().from(client.schema.customContextProjections)
+        .where(eq(client.schema.customContextProjections.runId, runId)).get()
+      const input = JSON.parse(projection?.requestJson ?? '{}') as { messages: { content: string }[] }
+      const memory = input.messages.find(({ content }) => content.includes('<conversation_memory>'))?.content ?? ''
+      const facts = JSON.parse(memory.split('<conversation_memory>\n')[1]?.split('\n</conversation_memory>')[0] ?? '[]')
+      expect(facts).toEqual([expect.objectContaining({
+        content: value, revision: index + 1, sourceMessageId: run.triggerMessageId,
+      })])
+      if (factId) expect(facts[0].factId).toBe(factId)
+      factId = facts[0].factId
+      if (index === 1) expect(memory).not.toContain(oldPath)
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const { clearConversationHistory } = await import('./conversation-service')
+    await clearConversationHistory(conversationId)
+    expect(client.db.select().from(client.schema.stableMemoryRevisions)
+      .where(eq(client.schema.stableMemoryRevisions.conversationId, conversationId)).all()).toEqual([])
+  })
+
   it('checks the actual last file write, publishes inline, then regenerates with the same rule and a fresh receipt', async () => {
     const { conversationId, draft, workspace } = await setup()
     const active = await activate(conversationId, draft)

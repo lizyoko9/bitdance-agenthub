@@ -1,5 +1,6 @@
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 
+import type { ExecuteIsolatedTool } from '@/server/isolated-workspace-types'
 import type { AdapterName, ModelProvider, StreamEvent } from '@/shared/types'
 
 import type { PreparedCustomProjection } from './custom-context-projection'
@@ -46,6 +47,9 @@ export interface AdapterInput {
   /** 当前 run 可用的工具名列表。AgentRunner 已经做完 override 选择，adapter 直接用。
    *  SDK adapters use this to scope AgentHub MCP tools and Orchestrator plan-stage restrictions. */
   toolNames: string[]
+
+  /** Trusted callback installed only for an isolated Custom run. */
+  executeIsolatedTool?: ExecuteIsolatedTool
 
   /** 触发消息的附件（图片 / 文件），adapter 决定是否注入到 LLM content */
   attachments?: AdapterAttachment[]

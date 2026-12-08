@@ -4,6 +4,7 @@ import OpenAI from 'openai'
 import type { ChatCompletionCreateParamsStreaming } from 'openai/resources/chat/completions'
 
 import { newMessageId } from '@/server/ids'
+import { isIsolatedWorkspaceTool } from '@/server/isolated-workspace-types'
 import { toolRegistry } from '@/server/tools/registry'
 import type { ToolContext } from '@/server/tools/types'
 import type { DeployStatusRecord, ModelProvider, StreamEvent } from '@/shared/types'
@@ -34,6 +35,11 @@ import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './ty
  */
 
 type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam
+
+export type PrepareDeliveryCorrection = () => Promise<{
+  feedback: string
+  allowWrite: (args: unknown) => Promise<boolean>
+} | undefined>
 
 interface AccumulatingToolCall {
   id: string
@@ -67,7 +73,11 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     this.options = { ...options, requestTimeoutMs: resolveCustomRequestTimeoutMs(options.requestTimeoutMs) }
   }
 
-  async *stream(input: AdapterInput, signal: AbortSignal): AsyncIterable<StreamEvent> {
+  async *stream(
+    input: AdapterInput,
+    signal: AbortSignal,
+    prepareDeliveryCorrection?: PrepareDeliveryCorrection,
+  ): AsyncIterable<StreamEvent> {
     if (!input.customConfig) {
       throw new Error('CustomAgentAdapter requires customConfig')
     }
@@ -85,10 +95,22 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
 
     const textOnlyLimit = this.options.textOnlyResponseMaxBytes
     const toolNames = textOnlyLimit === undefined ? input.toolNames.filter(name => name !== 'read_bash_output') : []
-    const archiveBashOutput = this.bashOutputArchiveEnabled && toolNames.includes('bash')
+    const archiveBashOutput = this.bashOutputArchiveEnabled && !input.executeIsolatedTool && toolNames.includes('bash')
     if (archiveBashOutput) toolNames.push('read_bash_output')
     const toolDefs = toolRegistry.resolve(toolNames)
-    const apiTools = toolDefs.map(toApiTool)
+    const isolatedTools = input.executeIsolatedTool ? new Set(toolDefs.map((tool) => tool.name)) : null
+    const apiTools = toolDefs.map((tool) => {
+      if (!isolatedTools || tool.name !== 'fs_read') return toApiTool(tool)
+      return toApiTool({
+        name: tool.name,
+        description: 'Read a text file from the workspace. Path can be relative (to the workspace root) or absolute (must still resolve inside the workspace). Returns UTF-8 contents truncated to 50,000 characters. Use this to inspect source code, configs, etc.',
+        parameters: {
+          type: 'object',
+          required: ['path'],
+          properties: { path: { type: 'string', description: 'File path. Relative paths resolve from the workspace root.' } },
+        },
+      })
+    })
 
     const ctx: ToolContext = {
       conversationId: input.conversationId,
@@ -96,10 +118,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       agentId: input.agentId,
       runId: input.runId,
       abortSignal: signal,
-      ...(this.artifactPagingEnabled ? { artifactPagingEnabled: true } : {}),
+      ...(this.artifactPagingEnabled && !isolatedTools ? { artifactPagingEnabled: true } : {}),
       ...(archiveBashOutput ? { bashOutputArchiveEnabled: true } : {}),
-      ...(input.textPagingEnabled ? { textPagingEnabled: true } : {}),
-      ...(input.historySearchEnabled ? { historySearchEnabled: true } : {}),
+      ...(input.textPagingEnabled && !isolatedTools ? { textPagingEnabled: true } : {}),
+      ...(input.historySearchEnabled && !isolatedTools ? { historySearchEnabled: true } : {}),
     }
 
     // 构造 user message content：若 agent 声明 vision + 实际有图片，走 multimodal blocks
@@ -122,7 +144,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       : undefined
     const fixedMessageCount = messages.length
     const exchanges: CustomContextExchange[] = []
-    const recordProjection = input.recordCustomProjection
+    const recordProjection = input.executeIsolatedTool ? undefined : input.recordCustomProjection
     const omittedExchanges: string[] = []
     const parameters: ChatCompletionCreateParamsStreaming = {
       model: modelId,
@@ -134,6 +156,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     }
 
     let turn = 0
+    let correction: Awaited<ReturnType<PrepareDeliveryCorrection>>
     // 跨 turn 累加 token 用量；run 结束前 yield run.usage 给 AgentRunner 落库
     const runUsage = {
       inputTokens: 0,
@@ -160,6 +183,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           if (recordProjection) {
             reportCustomProjection(recordProjection, 'context_budget_rejected', turn, parameters, fixedMessageCount, exchanges, omittedExchanges)
           }
+          if (correction) break
           yield baseEvent(input, {
             type: 'run.usage',
             runId: input.runId,
@@ -202,10 +226,11 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         if (recordProjection) {
           reportCustomProjection(recordProjection, 'prepared', turn, parameters, fixedMessageCount, exchanges, omittedExchanges)
         }
-        stream = await client.chat.completions.create(parameters, { signal })
+        stream = await client.chat.completions.create(parameters, { signal, ...(correction ? { maxRetries: 0 } : {}) })
       } catch (err) {
         request?.finish(signal.aborted ? 'aborted' : 'failed')
         yield baseEvent(input, { type: 'message.end', messageId })
+        if (correction) break
         throw request?.policyError ?? err
       }
 
@@ -298,7 +323,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         requestStatus = 'completed'
       } catch (error) {
         requestStatus = signal.aborted ? 'aborted' : 'failed'
-        throw error
+        if (!correction) throw error
       } finally {
         request?.finish(signal.aborted ? 'aborted' : requestStatus)
       }
@@ -342,12 +367,26 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       messages.push(assistantMsg as ChatMessage)
 
       const modelStopped = finishReason === 'stop' && toolCallBuffer.size === 0
-      const requestsTools = finishReason === 'tool_calls' && toolCalls.length > 0 && toolCalls.length === toolCallBuffer.size
+      const requestsTools = requestStatus === 'completed'
+        && finishReason === 'tool_calls' && toolCalls.length > 0 && toolCalls.length === toolCallBuffer.size
       if (!requestsTools) {
         if (msgUsage.inputTokens > 0 || msgUsage.outputTokens > 0) {
           yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })
         }
         yield baseEvent(input, { type: 'message.end', messageId })
+        if (correction) break
+        if (modelStopped && turn < this.maxTurns && !signal.aborted && textOnlyLimit === undefined
+          && !isolatedTools && toolNames.includes('fs_write') && prepareDeliveryCorrection) {
+          correction = await prepareDeliveryCorrection()
+          if (correction) {
+            messages.push({ role: 'user', content: correction.feedback })
+            const lastExchange = exchanges.at(-1)
+            if (lastExchange) lastExchange.messageCount += 2
+            else if (budget || recordProjection) exchanges.push({ messageId, messageCount: 2, hadError: false })
+            parameters.tools = apiTools.filter((tool) => tool.type === 'function' && tool.function.name === 'fs_write')
+            continue
+          }
+        }
         yield baseEvent(input, {
           type: 'run.usage',
           runId: input.runId,
@@ -365,12 +404,28 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       let exchangeHadError = false
       const archiveResults: CustomContextArchiveResult[] = []
       for (const tc of toolCalls) {
+        if (isolatedTools && (!isolatedTools.has(tc.name) || !isIsolatedWorkspaceTool(tc.name))) {
+          const denial = { kind: 'policy_denied', error: 'Tool is not authorized for this isolated task', toolName: tc.name }
+          yield baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denial) })
+          exchangeHadError = true
+          continue
+        }
         let args: unknown
         try {
           args = tc.argsBuffer ? JSON.parse(tc.argsBuffer) : {}
         } catch {
           args = {}
         }
+        if (correction && (tc.name !== 'fs_write' || !await correction.allowWrite(args))) continue
+        if (isolatedTools && tc.name === 'fs_read' && args && typeof args === 'object' && 'page' in args) {
+          const denial = { kind: 'policy_denied', error: 'Paged reads are unavailable in isolated tasks', toolName: tc.name }
+          yield baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
+          messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denial) })
+          exchangeHadError = true
+          continue
+        }
+
         try {
           // Consumers may execute a tool as soon as tool.call is published.
           this.options.toolPolicy?.beforeTool({
@@ -386,6 +441,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
             args,
           }, signal)
         } catch (error) {
+          if (correction) break
           if (msgUsage.inputTokens > 0 || msgUsage.outputTokens > 0) {
             yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })
           }
@@ -402,7 +458,9 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           args,
         })
 
-        const result = await toolRegistry.execute(tc.name, args, ctx)
+        const result = input.executeIsolatedTool && isIsolatedWorkspaceTool(tc.name)
+          ? await input.executeIsolatedTool(tc.name, args, signal)
+          : await toolRegistry.execute(tc.name, args, ctx)
         const value = result.ok ? result.value : { error: result.error }
         const isError = !result.ok || result.isError === true
         exchangeHadError ||= isError
@@ -477,6 +535,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })
       }
       yield baseEvent(input, { type: 'message.end', messageId })
+      if (correction) break
       // 继续下一轮
     }
     yield baseEvent(input, {
@@ -484,7 +543,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       runId: input.runId,
       usage: { ...runUsage, model: modelId },
     })
-    if (signal.aborted) return
+    if (signal.aborted || correction) return
     throw new CustomAgentTerminationError('iteration_limit', turn, this.maxTurns)
   }
 }

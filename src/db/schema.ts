@@ -6,6 +6,7 @@
 
 import { sql } from 'drizzle-orm'
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import type { IsolatedWorkspaceBinding } from '@/server/isolated-workspace-types'
 import type { DeliveryFixture, DeliveryInput, DeliveryReceiptView, DeliveryRequirement, DeliveryRunAcceptance } from '@/shared/delivery-validation'
 import type { SkillCandidateDraft } from '@/shared/skill-candidates'
 import type { ArtifactContent, ArtifactType, AdapterName, MessagePart, ModelProvider } from '@/shared/types'
@@ -140,6 +141,7 @@ export const messages = sqliteTable(
     status: text('status', { enum: ['streaming', 'complete', 'error', 'aborted'] }).notNull(),
     parentMessageId: text('parent_message_id'),
     deliveryValidationRevisionId: text('delivery_validation_revision_id'),
+    isolatedWorkspaceBinding: text('isolated_workspace_binding', { mode: 'json' }).$type<IsolatedWorkspaceBinding>(),
     mentionedAgentIds: text('mentioned_agent_ids', { mode: 'json' })
       .$type<string[]>()
       .notNull()
@@ -378,12 +380,16 @@ export const stableMemoryRevisions = sqliteTable(
     label: text('label').notNull(),
     content: text('content').notNull(),
     sourceMessageId: text('source_message_id'),
+    automaticFactKey: text('automatic_fact_key'),
+    sourceExcerpt: text('source_excerpt'),
     expiresAt: integer('expires_at'),
     state: text('state', { enum: ['active', 'retired'] }).notNull(),
     createdAt: integer('created_at').notNull(),
   },
   (t) => [
     uniqueIndex('uidx_stable_memory_revision').on(t.factId, t.revision),
+    uniqueIndex('uidx_stable_memory_automatic_source')
+      .on(t.conversationId, t.automaticFactKey, t.sourceMessageId),
     index('idx_stable_memory_conversation').on(t.conversationId, t.factId),
   ],
 )
@@ -456,8 +462,9 @@ export interface ConversationWithMeta extends ConversationRow {
 }
 
 type StoredMessageRow = typeof messages.$inferSelect
-export type MessageRow = Omit<StoredMessageRow, 'deliveryValidationRevisionId'> &
-  Partial<Pick<StoredMessageRow, 'deliveryValidationRevisionId'>>
+type OptionalMessageBindings = 'deliveryValidationRevisionId' | 'isolatedWorkspaceBinding'
+export type MessageRow = Omit<StoredMessageRow, OptionalMessageBindings> &
+  Partial<Pick<StoredMessageRow, OptionalMessageBindings>>
 export type MessageInsert = typeof messages.$inferInsert
 
 export type ArtifactRow = typeof artifacts.$inferSelect

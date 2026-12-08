@@ -364,8 +364,36 @@ function toMobileMessagePart(part: MessagePart): MobileMessagePart {
         unverified: '交付未验证', not_run: '交付未执行验收',
       }
       const acceptance = part.acceptance
-      const detail = acceptance.reason ?? acceptance.checks?.find((check) => check.status !== 'pass')?.location
+      const issue = acceptance.checks?.find((check) => check.status !== 'pass')
+      const detail = acceptance.reason ?? [issue?.location, issue?.reason].filter(Boolean).join(' · ')
       return { type: 'text', content: labels[acceptance.status] + (detail ? ' · ' + detail : '') }
+    }
+    case 'file_delivery_checks': {
+      const format = { pass: '格式检查通过', fail: '格式检查失败', unverified: '格式未验证' }
+      const delivery = { pass: '交付检查通过', fail: '交付检查失败', unverified: '交付未验证' }
+      const verification = { pass: '核查通过', fail: '核查失败', unverified: '核查未验证' }
+      const changes = {
+        created: '运行期间出现新文件', changed: '运行期间内容有变化', unchanged: '内容与运行前相同',
+        unverified: '内容变化未验证', not_required: '核查现有文件',
+      }
+      const requirements = { pass: '满足', fail: '不满足', unverified: '未验证' }
+      return {
+        type: 'text',
+        content: ['交付文件检查', ...part.checks.flatMap((check) => {
+          const { evidence, formatStatus, status } = check
+          const labels = evidence?.intent === 'verify' ? verification : evidence ? delivery : format
+          return [
+            [check.path, labels[status], evidence && changes[evidence.change], check.reason].filter(Boolean).join(' · '),
+            ...(evidence?.write === 'verified' ? ['本轮写入已核实'] : []),
+            ...(evidence?.write === 'unverified' ? ['写入来源未验证'] : []),
+            ...(formatStatus ? [format[formatStatus]] : []),
+            ...(check.requirements ?? []).map(({ requirement, status, location, expected, observed, reason }) => [
+              requirements[status], requirement, location, expected != null ? `预期 ${expected}` : undefined,
+              observed != null ? `实际 ${observed}` : undefined, reason,
+            ].filter(Boolean).join(' · ')),
+          ]
+        })].join('\n'),
+      }
     }
     case 'image_attachment':
       return { type: 'attachment', fileName: part.fileName, kind: 'image' }

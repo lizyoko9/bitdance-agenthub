@@ -189,6 +189,31 @@ describe('Custom adapter optional request policy', () => {
     expect(tools.execute).toHaveBeenCalledTimes(1)
   })
 
+  it('does not prepare a correction when a normal stop uses the final configured turn', async () => {
+    const prepare = vi.fn()
+    const stream = new CustomAgentAdapter({ maxTurns: 1 }).stream(
+      input({ toolNames: ['fs_write'] }), new AbortController().signal, prepare,
+    )
+    const events: StreamEvent[] = []
+    for await (const event of stream) events.push(event)
+    expect(prepare).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(events.at(-1)?.type).toBe('run.usage')
+  })
+
+  it('does not automatically retry an unavailable correction request', async () => {
+    fetchMock.mockResolvedValueOnce(done()).mockResolvedValueOnce(new Response('{}', { status: 429 }))
+    const stream = new CustomAgentAdapter().stream(
+      input({ toolNames: ['fs_write'] }), new AbortController().signal,
+      async () => ({ feedback: 'Fix the draft', allowWrite: async () => true }),
+    )
+    const events: StreamEvent[] = []
+    for await (const event of stream) events.push(event)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(tools.execute).not.toHaveBeenCalled()
+    expect(events.at(-1)?.type).toBe('run.usage')
+  })
+
   it('uses environment configuration unless a runtime override is supplied', async () => {
     vi.stubEnv('AGENTHUB_CUSTOM_MAX_TURNS', '1')
     fetchMock.mockImplementation(async () => toolResponse())

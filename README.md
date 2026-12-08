@@ -183,6 +183,10 @@ ARK_API_KEY=...
 
 Claude Code can also work from an existing local Claude Code login without a separate Anthropic API key.
 
+### Isolated Custom tasks
+
+With a [configured local Docker worker](docker/isolated-worker/README.md), open a single Custom Agent conversation bound to a local project and use **隔离执行**. Bash and the file tools share an offline task copy. Open **隔离任务变更审核** to review its final changes and apply them to the project. The first release applies regular UTF-8 additions and edits up to 1 MiB per file. Deletions, renames, and binary changes make the entire changeset ineligible for apply.
+
 ---
 
 ## Desktop App

@@ -2,6 +2,7 @@ export interface RunFileEvidence {
   path: string
   absolutePath: string
   bytes?: number
+  sha256?: string
   applied?: 'auto' | 'review'
 }
 

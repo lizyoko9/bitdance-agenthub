@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 import { eq } from 'drizzle-orm'
 import { z } from 'zod'
 
@@ -70,6 +72,7 @@ export const fsWriteTool: ToolDef = {
           path: parsed.data.path,
           absolutePath: result.absolutePath,
           bytes: result.bytes,
+          sha256: createHash('sha256').update(parsed.data.content, 'utf8').digest('hex'),
           applied: 'auto',
         })
         return { ok: true, value: { ...result, applied: 'auto' as const } }
@@ -120,6 +123,7 @@ export const fsWriteTool: ToolDef = {
       path: parsed.data.path,
       absolutePath: absPath,
       bytes: Buffer.byteLength(parsed.data.content, 'utf8'),
+      sha256: createHash('sha256').update(parsed.data.content, 'utf8').digest('hex'),
       applied: 'review',
     })
 

@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { and, desc, eq, inArray } from 'drizzle-orm'
 
 import { db, schema } from '@/db/client'
 import type {
   DeliveryCatalog,
+  DeliveryCheckView,
   DeliveryInput,
   DeliveryPlanView,
   DeliveryReceiptView,
@@ -18,8 +20,16 @@ import {
   parseDeliveryDraft,
   qualifyDeliveryDraft,
   renderDeliveryRule,
+  type DeliverySnapshot,
 } from './delivery-validation-engine'
-import { captureDeliverySnapshots } from './delivery-validation-snapshot'
+import {
+  captureDeliverySnapshots,
+  captureDeliverySnapshotsWithRoot,
+  deliveryWorkspaceIdentityMatches,
+  sameDeliveryWorkspaceIdentity,
+  type DeliveryWorkspaceIdentity,
+} from './delivery-validation-snapshot'
+import type { RunToolEvidence } from './dispatch-run-evidence'
 import { getEffectiveCwd } from './workspace-utils'
 
 const revisions = schema.deliveryValidationRevisions
@@ -284,28 +294,116 @@ export function assertDeliveryRevisionEligible(conversationId: string, revisionI
   requireEligible(getRevision(conversationId, revisionId), true)
 }
 
+export interface FormalDeliveryProduction {
+  revisionId: string
+  baselineRoot?: DeliveryWorkspaceIdentity
+  collect: (evidence: RunToolEvidence) => void
+  check: (snapshots: Record<string, DeliverySnapshot>, root?: DeliveryWorkspaceIdentity) => DeliveryCheckView[]
+}
+
+function deliveryPathKey(filePath: string): string {
+  return process.platform === 'win32' ? filePath.toLowerCase() : filePath
+}
+
+export async function prepareFormalDeliveryProduction(
+  conversationId: string, revisionId: string, targetPaths: readonly string[], signal: AbortSignal,
+): Promise<FormalDeliveryProduction> {
+  const revision = getRevision(conversationId, revisionId)
+  requireEligible(revision, true)
+  const workspace = getWorkspace(conversationId)
+  const cwd = getEffectiveCwd(workspace)
+  const inputsByPath = new Map(revision.inputs.map(input => [deliveryPathKey(input.path), input]))
+  const targets = new Set(targetPaths.map(deliveryPathKey))
+  const inputs = revision.inputs.filter(input => targets.has(deliveryPathKey(input.path)))
+  const declaredPaths = new Set(inputs.map(input => deliveryPathKey(path.resolve(cwd, input.path))))
+  const { root: baselineRoot, snapshots } = await captureDeliverySnapshotsWithRoot(workspace, inputs, signal)
+  const beforeByAlias = new Map(inputs.map(({ alias }) => {
+    const snapshot = snapshots[alias]
+    return [alias, {
+      status: snapshot.status,
+      sha256: snapshot.status === 'ready' ? snapshot.sha256 : undefined,
+    }]
+  }))
+  const writtenDigests = new Map<string, string>()
+
+  return {
+    revisionId,
+    baselineRoot,
+    collect: (evidence) => {
+      for (const write of evidence.fileWrites) {
+        const absolutePath = deliveryPathKey(path.resolve(write.absolutePath))
+        if (declaredPaths.has(absolutePath) && write.applied && write.sha256) {
+          writtenDigests.set(absolutePath, write.sha256)
+        }
+      }
+    },
+    check: (snapshots, root) => {
+      const sameRoot = baselineRoot && root && sameDeliveryWorkspaceIdentity(baselineRoot, root)
+      return targetPaths.map((targetPath): DeliveryCheckView => {
+        const base = { ruleId: 'run:production', requirementId: '', location: targetPath }
+        const input = inputsByPath.get(deliveryPathKey(targetPath))
+        if (!input) return { ...base, status: 'unverified', reason: '正式规则未声明此交付文件。' }
+        const before = beforeByAlias.get(input.alias)
+        const after = snapshots[input.alias]
+        if (!sameRoot) return { ...base, status: 'unverified', reason: '无法确认执行前后使用同一工作目录。' }
+        if (after.status !== 'ready') return after.status === 'missing'
+          ? { ...base, status: 'fail', reason: '本轮结束时交付文件不存在。' }
+          : { ...base, status: 'unverified', reason: after.reason }
+        if (!before || before.status === 'unavailable') {
+          return { ...base, status: 'unverified', reason: '缺少同一工作目录的可靠执行前快照。' }
+        }
+        if (before.status === 'ready' && before.sha256 === after.sha256) {
+          return { ...base, status: 'fail', reason: '文件内容与执行前一致，本轮没有交付新内容。' }
+        }
+        const written = writtenDigests.get(deliveryPathKey(path.resolve(cwd, input.path)))
+        if (written !== after.sha256) {
+          return { ...base, status: 'unverified', reason: '已观察到内容变化，缺少本轮写入该内容的确切证据。' }
+        }
+        return { ...base, status: 'pass', reason: '本轮实际写入的内容与验收快照一致。' }
+      })
+    },
+  }
+}
+
 export async function validateDeliveryRevision(conversationId: string, revisionId: string, signal: AbortSignal) {
   const commit = await prepareDeliveryValidation(conversationId, revisionId, signal)
   return db.transaction(() => commit())
 }
 
-export async function prepareDeliveryValidation(conversationId: string, revisionId: string, signal: AbortSignal) {
+export async function prepareDeliveryValidation(
+  conversationId: string, revisionId: string, signal: AbortSignal, production?: FormalDeliveryProduction,
+) {
   signal.throwIfAborted()
+  if (production && production.revisionId !== revisionId) throw new DeliveryValidationError('产出证据与规则绑定不一致')
   const revision = getRevision(conversationId, revisionId)
   requireEligible(revision, true)
   const workspace = getWorkspace(conversationId)
   const draft = parseDeliveryDraft(revision.definition, revision)
-  const snapshots = await captureDeliverySnapshots(workspace, revision.inputs, signal)
-  const confirmation = await captureDeliverySnapshots(workspace, revision.inputs, signal)
+  const capture = async (): Promise<{ snapshots: Record<string, DeliverySnapshot>; root?: DeliveryWorkspaceIdentity }> => production
+    ? captureDeliverySnapshotsWithRoot(workspace, revision.inputs, signal)
+    : { snapshots: await captureDeliverySnapshots(workspace, revision.inputs, signal) }
+  const { snapshots, root } = await capture()
+  const confirmation = await capture()
+  const stableRoot = root && confirmation.root && sameDeliveryWorkspaceIdentity(root, confirmation.root) ? root : undefined
+  const scopeChanged = stableRoot && production?.baselineRoot && !sameDeliveryWorkspaceIdentity(production.baselineRoot, stableRoot)
+  const finalRoot = scopeChanged ? undefined : stableRoot
   for (const { alias } of revision.inputs) {
     const first = snapshots[alias]
-    const second = confirmation[alias]
+    const second = confirmation.snapshots[alias]
+    if (production && !finalRoot) {
+      snapshots[alias] = { status: 'unavailable', reason: '工作目录在执行或检查期间发生变化。' }
+      continue
+    }
     if (first.status !== second.status || (first.status === 'ready' && second.status === 'ready' && first.sha256 !== second.sha256)) {
       snapshots[alias] = { status: 'unavailable', reason: '文件在检查期间发生变化' }
     }
   }
   signal.throwIfAborted()
   const evaluation = evaluateDeliveryDraft(draft, revision, snapshots)
+  const productionChecks = production?.check(snapshots, finalRoot) ?? []
+  const checked = [...evaluation.checks, ...productionChecks]
+  const status = checked.some(check => check.status === 'fail') ? 'fail'
+    : checked.some(check => check.status === 'unverified') ? 'unverified' : evaluation.status
   const inputs = revision.inputs.map(({ alias, path }) => {
     const snapshot = snapshots[alias]
     return { alias, path, status: snapshot.status, ...(snapshot.status === 'ready' ? { sha256: snapshot.sha256 } : {}) }
@@ -317,6 +415,10 @@ export async function prepareDeliveryValidation(conversationId: string, revision
     const current = getRevision(conversationId, revisionId)
     requireEligible(current, true)
     if (current.definitionDigest !== revision.definitionDigest) throw new DeliveryValidationError('规则版本在验证期间发生变化')
+    if (production && !runId) throw new DeliveryValidationError('产出证据必须关联本轮正式交付任务')
+    if (finalRoot && !deliveryWorkspaceIdentityMatches(workspace, finalRoot)) {
+      throw new DeliveryValidationError('工作目录在保存验收结果前发生变化')
+    }
     if (runId) {
       const run = db.select({
         status: schema.agentRuns.status,
@@ -332,7 +434,7 @@ export async function prepareDeliveryValidation(conversationId: string, revision
     const row = db.insert(receipts).values({
       id: randomUUID(), revisionId, definitionDigest: revision.definitionDigest,
       engineVersion: revision.engineVersion, createdAt: Date.now(),
-      result: { ...evaluation, inputs, ...(runId ? { runId } : {}) },
+      result: { status, checks: checked, inputs, ...(runId ? { runId } : {}) },
     }).returning().get()
     committed = true
     return toReceipt(row)

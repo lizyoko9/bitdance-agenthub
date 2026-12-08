@@ -331,6 +331,8 @@ function hasMarkdownHeading(text: string, required: string, level: number | unde
   return false
 }
 
+export { parseJson as parseDeliveryJson, hasMarkdownHeading as hasDeliveryMarkdownHeading }
+
 function boolean(value: unknown): boolean {
   if (typeof value !== 'boolean') throw new Unverified('Expression requires a boolean operand')
   return value

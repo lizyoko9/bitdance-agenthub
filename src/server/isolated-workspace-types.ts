@@ -1,0 +1,29 @@
+import type { ToolResult } from './tools/types'
+
+export interface IsolatedWorkspaceBinding {
+  workspaceId: string
+  rootPath: string
+  device: string
+  inode: string
+}
+
+export interface IsolatedFile {
+  path: string
+  bytes: Buffer
+  mode: number
+}
+
+export interface IsolatedSnapshot {
+  files: IsolatedFile[]
+  unsupported?: string[]
+}
+
+export const ISOLATED_WORKSPACE_PATH = '/workspace'
+export const ISOLATED_WORKSPACE_TOOLS = ['fs_read', 'fs_list', 'fs_write', 'bash'] as const
+export type IsolatedWorkspaceTool = typeof ISOLATED_WORKSPACE_TOOLS[number]
+export type IsolatedToolProfile = 'bash-only'
+export type ExecuteIsolatedTool = (name: IsolatedWorkspaceTool, args: unknown, signal: AbortSignal) => Promise<ToolResult>
+
+export function isIsolatedWorkspaceTool(name: string): name is IsolatedWorkspaceTool {
+  return ISOLATED_WORKSPACE_TOOLS.some((tool) => tool === name)
+}

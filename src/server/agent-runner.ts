@@ -19,11 +19,12 @@ import type {
   TaskResultReport,
 } from '@/shared/types'
 import type { DeliveryReceiptView, DeliveryRunAcceptance } from '@/shared/delivery-validation'
+import type { FileDeliveryCheck, FileDeliveryEvidence, FileDeliveryTarget } from '@/shared/file-delivery-check'
 import { estimateTokens, getModelLimits } from '@/shared/model-registry'
 import { buildSkillContext, skillInlineBudget } from '@/shared/skill-context'
 
 import { agentRegistry } from './adapters/registry'
-import { CustomAgentAdapter } from './adapters/custom-agent-adapter'
+import { CustomAgentAdapter, type PrepareDeliveryCorrection } from './adapters/custom-agent-adapter'
 import { CustomAgentTerminationError, CustomAgentTextOnlyResponseError } from './adapters/custom-agent-limits'
 import type { CustomProjectionHistorySource } from './adapters/custom-context-projection'
 import type { AdapterAttachment, AdapterInput } from './adapters/types'
@@ -35,6 +36,8 @@ import {
 } from './context-compaction-service'
 import { buildHistoryFor } from './conversation-context'
 import { saveCustomContextProjection } from './custom-context-projection-service'
+import type { FormalDeliveryProduction } from './delivery-validation-service'
+import { deliveryWorkspaceIdentityMatches, sameDeliveryWorkspaceIdentity, type DeliveryWorkspaceIdentity } from './delivery-validation-snapshot'
 import {
   clearFileWrites,
   getFileWrites,
@@ -63,7 +66,16 @@ import { runDispatchDag } from './dispatch-dag-scheduler'
 import { detectOverlapConflicts, type TaskExecutionWrites } from './dispatch-overlap-conflicts'
 import { evidenceGatesEnabled } from './eval-flags'
 import { eventBus } from './event-bus'
+import { captureFileDeliveryBaseline, checkFileDelivery } from './file-delivery-check'
+import { selectFileDeliveryPlan, type FileDeliveryPlan } from './file-delivery-plan'
 import { newArtifactId, newMessageId, newRunId } from './ids'
+import {
+  ISOLATED_WORKSPACE_PATH,
+  ISOLATED_WORKSPACE_TOOLS,
+  type IsolatedSnapshot,
+  type IsolatedToolProfile,
+  type IsolatedWorkspaceBinding,
+} from './isolated-workspace-types'
 import { createMessagePartsFlusher, type MessagePartsFlusher } from './message-parts-flusher'
 import { pendingDispatchPlans, type PlanReviewOutcome } from './pending-dispatch-plans'
 import { buildProjectFiles } from './project-artifact'
@@ -98,6 +110,8 @@ export interface RunArgs {
   conversationId: string
   triggerMessageId: string
   deliveryValidationRevisionId?: string
+  isolatedWorkspaceBinding?: IsolatedWorkspaceBinding
+  isolatedToolProfile?: IsolatedToolProfile
   parentRunId?: string
   /** 子 agent 调度时覆盖 prompt（外部 prompt，由 Orchestrator 构造） */
   overridePrompt?: string
@@ -127,6 +141,15 @@ interface RunExecutionResult {
   outputMessageIds: string[]
   outputArtifacts: Record<string, string>
   taskReport?: TaskResultReport
+}
+
+interface PreparedFileDelivery {
+  workspace: WorkspaceRow
+  root?: DeliveryWorkspaceIdentity
+  sourceText: string
+  intent: FileDeliveryEvidence['intent']
+  checks: FileDeliveryCheck[]
+  scopeNote?: string
 }
 
 interface DispatchTaskResult {
@@ -419,19 +442,69 @@ async function executeRun(
   }
 
   try {
+    if (args.isolatedWorkspaceBinding || triggerMessage.isolatedWorkspaceBinding || args.isolatedToolProfile !== undefined) {
+      const { result, files } = await executeIsolatedRun(runId, signal, args, agent, workspace, triggerMessage, prompt)
+      return await finalize(runId, args, signal.aborted ? 'aborted' : 'complete', result, undefined, true, { files })
+    }
+    let formalProduction: FormalDeliveryProduction | undefined
     if (args.deliveryValidationRevisionId) {
       await preflightBoundDelivery(args, args.deliveryValidationRevisionId, agent, triggerMessage)
-      if (signal.aborted) return await finalize(runId, args, 'aborted', emptyRunExecutionResult())
+      const plan = selectFileDeliveryPlan(prompt)
+      if (plan && plan.intent !== 'verify') {
+        const { prepareFormalDeliveryProduction } = await import('./delivery-validation-service')
+        formalProduction = await prepareFormalDeliveryProduction(
+          args.conversationId, args.deliveryValidationRevisionId, plan.targets.map(({ path }) => path), signal,
+        )
+      }
     }
+    const filePlan = ordinaryFileDeliveryPlan(args, agent, triggerMessage, prompt)
+    const baseline = filePlan && filePlan.intent !== 'verify'
+      ? await captureFileDeliveryBaseline(workspace, filePlan, signal).catch(() => undefined)
+      : undefined
+    signal.throwIfAborted()
+    const writes = new Map<string, string>()
+    const declaredPaths = filePlan && filePlan.intent !== 'verify'
+      ? new Set(filePlan.targets.map((target) => deliveryWritePath(path.resolve(getEffectiveCwd(workspace), target.path))))
+      : undefined
+    const captureDeliveryWrites = declaredPaths ? (evidence: RunToolEvidence) => {
+      for (const write of evidence.fileWrites) {
+        const absolutePath = deliveryWritePath(write.absolutePath)
+        if (!declaredPaths.has(absolutePath)) continue
+        if (write.applied && write.sha256) writes.set(absolutePath, write.sha256)
+        else writes.delete(absolutePath)
+      }
+    } : formalProduction?.collect
+    const assessFiles = filePlan && (() => checkFileDelivery(workspace, filePlan, baseline, writes, signal).catch(() => undefined))
+    let firstAssessment: Awaited<ReturnType<typeof checkFileDelivery>> | undefined
+    let correctionPrepared = false
+    const prepareCorrection: PrepareDeliveryCorrection | undefined =
+      filePlan && baseline?.root && captureDeliveryWrites && assessFiles ? async () => {
+        if (!hasAutomaticDeliveryWrite(workspace)) return
+        captureDeliveryWrites(getRunToolEvidence(runId))
+        firstAssessment = await assessFiles()
+        const correction = firstAssessment?.root && prepareFileCorrection(workspace, filePlan, firstAssessment, signal)
+        correctionPrepared = !!correction
+        return correction
+      } : undefined
     const result = agent.isOrchestrator
       ? await executeOrchestratorRun(runId, signal, args, agent, workspace, prompt, attachments)
-      : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments)
+      : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments, captureDeliveryWrites, prepareCorrection)
     if (signal.aborted) {
       return await finalize(runId, args, 'aborted', result)
     }
     if (args.deliveryValidationRevisionId) {
-      const pending = await prepareBoundDelivery(args.conversationId, args.deliveryValidationRevisionId, signal)
-      return await finalize(runId, args, 'complete', result, undefined, true, pending)
+      const pending = await prepareBoundDelivery(args.conversationId, args.deliveryValidationRevisionId, signal, formalProduction)
+      return await finalize(runId, args, 'complete', result, undefined, true, { formal: pending })
+    }
+    if (filePlan && assessFiles) {
+      const assessment = (!correctionPrepared ? firstAssessment : undefined) ?? await assessFiles()
+      if (signal.aborted) return await finalize(runId, args, 'aborted', result)
+      const checks = assessment?.checks ?? unverifiedFileDelivery(
+        filePlan.targets, filePlan.intent, '暂时无法读取交付文件的完整快照。',
+      )
+      return await finalize(runId, args, 'complete', result, undefined, true, {
+        files: { workspace, root: assessment?.root, sourceText: prompt, intent: filePlan.intent, checks },
+      })
     }
     return await finalize(runId, args, 'complete', result)
   } catch (err) {
@@ -441,6 +514,147 @@ async function executeRun(
     }
     const msg = err instanceof Error ? err.message : String(err)
     return finalize(runId, args, 'failed', emptyRunExecutionResult(), msg)
+  }
+}
+
+function isOrdinaryCustomRun(agent: AgentRow, args: RunArgs): boolean {
+  return agent.adapterName === 'custom' && !agent.isOrchestrator && !args.isolatedWorkspaceBinding && !args.parentRunId
+    && args.overridePrompt === undefined && args.overrideSystemPrompt === undefined
+    && args.overrideToolNames === undefined && !args.requireTaskReport
+}
+
+function ordinaryFileDeliveryPlan(args: RunArgs, agent: AgentRow, trigger: MessageRow, prompt: string) {
+  if (args.deliveryValidationRevisionId || !isOrdinaryCustomRun(agent, args)
+    || trigger.role !== 'user' || trigger.status !== 'complete' || trigger.parentMessageId
+    || trigger.parts.length !== 1 || trigger.parts[0].type !== 'text') return
+  const plan = selectFileDeliveryPlan(prompt)
+  if (!plan) return
+
+  const conversation = db.select({ mode: schema.conversations.mode, agentIds: schema.conversations.agentIds })
+    .from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).get()
+  return conversation?.mode === 'single' && conversation.agentIds.length === 1
+    && conversation.agentIds[0] === agent.id ? plan : undefined
+}
+
+function deliveryWritePath(absolutePath: string): string {
+  return process.platform === 'win32' ? absolutePath.toLowerCase() : absolutePath
+}
+
+function hasAutomaticDeliveryWrite(workspace: WorkspaceRow): boolean {
+  const conversation = db.select({
+    mode: schema.conversations.fsWriteApprovalMode,
+  }).from(schema.conversations).where(eq(schema.conversations.id, workspace.conversationId)).get()
+  return conversation?.mode === 'auto'
+}
+
+function prepareFileCorrection(
+  workspace: WorkspaceRow,
+  plan: FileDeliveryPlan,
+  assessment: Awaited<ReturnType<typeof checkFileDelivery>>,
+  signal: AbortSignal,
+): Awaited<ReturnType<PrepareDeliveryCorrection>> {
+  const root = assessment.root
+  if (!root || signal.aborted) return
+  const repairs = assessment.checks.filter((check) => check.status === 'fail' && check.sha256
+    && (check.evidence?.change === 'changed' || check.evidence?.change === 'created')
+    && check.evidence.write === 'verified')
+  if (!repairs.length) return
+  const targets = new Map(repairs.map((check) => [check.path, check]))
+  const feedback = repairs.map((check) => ({
+    path: check.path,
+    formatInvalid: check.formatStatus === 'fail',
+    requirements: check.requirements?.filter(({ status }) => status === 'fail')
+      .slice(0, 4).map(({ requirement, location, expected }) => ({ requirement, location, expected })),
+  }))
+  return {
+    feedback: '交付检查发现以下文件未满足明确要求。仅用 fs_write 修正列出的文件，每个文件最多写入一次。'
+      + '保留已满足的要求和原始任务范围。\n' + JSON.stringify(feedback),
+    async allowWrite(args) {
+      if (signal.aborted || !args || typeof args !== 'object' || !('path' in args) || typeof args.path !== 'string'
+        || !('content' in args) || typeof args.content !== 'string') return false
+      const target = targets.get(args.path)
+      if (!target || !hasAutomaticDeliveryWrite(workspace)) return false
+      targets.delete(target.path)
+      const current = getCurrentDeliveryWorkspace(db, workspace)
+      if (!current) return false
+      const fresh = await captureFileDeliveryBaseline(current, { ...plan, targets: [target] }, signal).catch(() => undefined)
+      const file = fresh?.files.get(target.path)
+      return !signal.aborted && !!fresh?.root && sameDeliveryWorkspaceIdentity(root, fresh.root)
+        && file?.status === 'ready' && file.sha256 === target.sha256
+    },
+  }
+}
+
+async function executeIsolatedRun(
+  runId: string,
+  signal: AbortSignal,
+  args: RunArgs,
+  agent: AgentRow,
+  workspace: WorkspaceRow,
+  trigger: MessageRow,
+  prompt: string,
+): Promise<{ result: RunExecutionResult; files?: PreparedFileDelivery }> {
+  const binding = args.isolatedWorkspaceBinding
+  const stored = trigger.isolatedWorkspaceBinding
+  const conversation = await db.query.conversations.findFirst({
+    where: eq(schema.conversations.id, args.conversationId),
+  })
+  if (!binding || !stored || binding.workspaceId !== stored.workspaceId || binding.rootPath !== stored.rootPath
+    || binding.device !== stored.device || binding.inode !== stored.inode
+    || trigger.role !== 'user' || trigger.status !== 'complete' || args.deliveryValidationRevisionId
+    || args.parentRunId || args.requireTaskReport || args.overridePrompt || args.overrideSystemPrompt || args.overrideToolNames
+    || (args.isolatedToolProfile !== undefined && args.isolatedToolProfile !== 'bash-only')
+    || agent.adapterName !== 'custom' || agent.isOrchestrator
+    || conversation?.mode !== 'single' || conversation.agentIds.length !== 1 || conversation.agentIds[0] !== agent.id) {
+    throw new Error('隔离任务的用户请求或执行者绑定无效')
+  }
+
+  const { assertIsolatedWorkspaceBinding } = await import('./isolated-workspace-session')
+  const { captureIsolatedSource, checkIsolatedFileDelivery, recordIsolatedChangeset } = await import('./isolated-changeset')
+  const { startIsolatedWorker } = await import('./isolated-worker')
+  const deadline = AbortSignal.timeout(10 * 60_000)
+  const taskSignal = AbortSignal.any([signal, deadline])
+  await assertIsolatedWorkspaceBinding(workspace, binding)
+  const source = await captureIsolatedSource(workspace)
+  const sourceIdentity = source.directories['']
+  if (source.workspaceId !== binding.workspaceId || source.root !== binding.rootPath
+    || String(sourceIdentity?.dev) !== binding.device || String(sourceIdentity?.ino) !== binding.inode) {
+    throw new Error('隔离任务的原项目在准备期间变化')
+  }
+  taskSignal.throwIfAborted()
+
+  const worker = await startIsolatedWorker(source.files, taskSignal)
+  let result: RunExecutionResult
+  let snapshot: IsolatedSnapshot
+  try {
+    const adapter = agentRegistry.getAdapter(agent)
+    const toolNames = args.isolatedToolProfile === 'bash-only' ? ['bash'] : [...ISOLATED_WORKSPACE_TOOLS]
+    const input = await buildAdapterInput(
+      args, agent, runId, prompt, workspace, toolNames, undefined, [],
+    )
+    input.executeIsolatedTool = (name, toolArgs, toolSignal) => worker.execute(name, toolArgs, toolSignal)
+    result = await consumeStream(adapter.stream(input, taskSignal), args.agentId, runId)
+    taskSignal.throwIfAborted()
+    snapshot = await worker.seal(taskSignal)
+  } finally {
+    try {
+      await worker.close()
+    } finally {
+      clearRunToolEvidence(runId)
+    }
+  }
+  taskSignal.throwIfAborted()
+  const plan = trigger.parts.length === 1 && trigger.parts[0].type === 'text' ? selectFileDeliveryPlan(prompt) : undefined
+  const checks = plan && checkIsolatedFileDelivery(source, snapshot, plan, taskSignal)
+  await recordIsolatedChangeset({ conversationId: args.conversationId, runId, source, snapshot })
+  return {
+    result,
+    ...(plan && checks ? {
+      files: {
+        workspace, sourceText: prompt, intent: plan.intent, checks,
+        scopeNote: '这些结果来自封存的隔离副本。原项目是否已更新，以任务变更审核中的应用状态为准。',
+      },
+    } : {}),
   }
 }
 
@@ -470,11 +684,12 @@ interface PreparedRunDelivery {
 
 async function prepareBoundDelivery(
   conversationId: string, revisionId: string, signal: AbortSignal,
+  production?: FormalDeliveryProduction,
 ): Promise<PreparedRunDelivery> {
   try {
     const { prepareDeliveryValidation, DeliveryValidationError } = await import('./delivery-validation-service')
     try {
-      const commit = await prepareDeliveryValidation(conversationId, revisionId, signal)
+      const commit = await prepareDeliveryValidation(conversationId, revisionId, signal, production)
       return {
         signal,
         commit(ownerRunId) {
@@ -584,6 +799,8 @@ async function executeSimpleRun(
   workspace: WorkspaceRow,
   prompt: string,
   attachments: AdapterAttachment[],
+  captureDeliveryWrites?: (evidence: RunToolEvidence) => void,
+  prepareCorrection?: PrepareDeliveryCorrection,
 ): Promise<RunExecutionResult> {
   const baseToolNames = args.overrideToolNames ?? agent.toolNames
   const toolNames = args.requireTaskReport
@@ -591,34 +808,29 @@ async function executeSimpleRun(
     : baseToolNames
 
   const adapter = agentRegistry.getAdapter(agent)
-  const stream = adapter.stream(
-    await buildAdapterInput(
-      args,
-      agent,
-      runId,
-      prompt,
-      workspace,
-      toolNames,
-      args.overrideSystemPrompt,
-      attachments,
-    ),
-    signal,
+  const input = await buildAdapterInput(
+    args, agent, runId, prompt, workspace, toolNames, args.overrideSystemPrompt, attachments,
   )
-
-  const result = await consumeStream(stream, args.agentId, runId)
-  if (args.parentRunId) return result
+  const stream = adapter instanceof CustomAgentAdapter && prepareCorrection
+    ? adapter.stream(input, signal, prepareCorrection)
+    : adapter.stream(input, signal)
 
   try {
+    const result = await consumeStream(stream, args.agentId, runId)
+    if (args.parentRunId) return result
+
+    const evidence = getRunToolEvidence(runId)
+    captureDeliveryWrites?.(evidence)
     await maybeCreateProjectArtifact({
-      evidence: getRunToolEvidence(runId),
+      evidence,
       conversationId: args.conversationId,
       agentId: args.agentId,
       result,
     })
+    return result
   } finally {
-    clearRunToolEvidence(runId)
+    if (!args.parentRunId) clearRunToolEvidence(runId)
   }
-  return result
 }
 
 // ─── Orchestrator ──────────────────────────────────────────
@@ -1956,7 +2168,7 @@ async function finalize(
   result: RunExecutionResult,
   error?: string,
   showFailureInChat = true,
-  pendingDelivery?: PreparedRunDelivery,
+  completion?: { formal?: PreparedRunDelivery; files?: PreparedFileDelivery },
 ): Promise<RunResult> {
   const finishedAt = Date.now()
 
@@ -1965,9 +2177,10 @@ async function finalize(
   }
 
   let deliveryAcceptance: DeliveryRunAcceptance | undefined
+  let fileDeliveryMessage: MessageRecord | undefined
   const revisionId = args.deliveryValidationRevisionId
   if (revisionId) {
-    const terminal = persistBoundDelivery(runId, args, revisionId, status, finishedAt, error, pendingDelivery)
+    const terminal = persistBoundDelivery(runId, args, revisionId, status, finishedAt, error, completion?.formal)
     if (!terminal) return { runId, status: status === 'complete' ? 'aborted' : status, error, ...result }
     deliveryAcceptance = terminal.acceptance
     status = terminal.status
@@ -1979,14 +2192,30 @@ async function finalize(
       message: terminal.message,
     })
   } else {
-    db.update(schema.agentRuns)
-      .set({ status, finishedAt, error: error ?? null })
-      .where(eq(schema.agentRuns.id, runId))
-      .run()
-    db.update(schema.messages)
-      .set({ status: status === 'complete' ? 'complete' : status === 'aborted' ? 'aborted' : 'error' })
-      .where(and(eq(schema.messages.runId, runId), eq(schema.messages.status, 'streaming')))
-      .run()
+    const finish = (tx: Pick<typeof db, 'select' | 'insert' | 'update' | 'transaction'>) => {
+      const run = schema.agentRuns
+      const scope = completion?.files
+        ? and(eq(run.id, runId), eq(run.conversationId, args.conversationId), eq(run.status, 'running'))
+        : eq(run.id, runId)
+      const updated = tx.update(schema.agentRuns)
+        .set({ status, finishedAt, error: error ?? null })
+        .where(scope)
+        .run()
+      if (completion?.files && !updated.changes) return
+      tx.update(schema.messages)
+        .set({ status: status === 'complete' ? 'complete' : status === 'aborted' ? 'aborted' : 'error' })
+        .where(and(eq(schema.messages.runId, runId), eq(schema.messages.status, 'streaming')))
+        .run()
+      if (updated.changes && status === 'complete' && completion?.files) {
+        const files = completion.files
+        try {
+          return tx.transaction((savepoint) => persistFileDeliveryChecks(savepoint, runId, args, files, finishedAt))
+        } catch {
+          console.warn('[agent-runner] could not persist file delivery checks')
+        }
+      }
+    }
+    fileDeliveryMessage = completion?.files ? db.transaction(finish) : finish(db)
   }
 
   // 失败 / 中止时把错误信息暴露给用户：如果该 run 已有 streaming message，把
@@ -2000,6 +2229,15 @@ async function finalize(
       .set({ updatedAt: finishedAt })
       .where(eq(schema.conversations.id, args.conversationId))
       .run()
+  }
+
+  if (fileDeliveryMessage) {
+    publish({
+      type: 'message.added',
+      conversationId: args.conversationId,
+      timestamp: finishedAt,
+      message: fileDeliveryMessage,
+    })
   }
 
   publish({
@@ -2021,6 +2259,66 @@ async function finalize(
     ...(result.taskReport ? { taskReport: result.taskReport } : {}),
     ...(deliveryAcceptance ? { deliveryAcceptance } : {}),
   }
+}
+
+function unverifiedFileDelivery(
+  targets: readonly FileDeliveryTarget[],
+  intent: FileDeliveryEvidence['intent'],
+  reason: string,
+): FileDeliveryCheck[] {
+  const state = intent === 'verify' ? 'not_required' : 'unverified'
+  return targets.map(({ path, format }) => ({
+    path, format, status: 'unverified', formatStatus: 'unverified', reason,
+    evidence: { intent, change: state, write: state },
+  }))
+}
+
+function getCurrentDeliveryWorkspace(tx: Pick<typeof db, 'select'>, expected: WorkspaceRow): WorkspaceRow | undefined {
+  const workspace = tx.select().from(schema.workspaces)
+    .where(eq(schema.workspaces.conversationId, expected.conversationId)).get()
+  return workspace?.id === expected.id && workspace.mode === expected.mode
+    && workspace.rootPath === expected.rootPath && workspace.boundPath === expected.boundPath ? workspace : undefined
+}
+
+function persistFileDeliveryChecks(
+  tx: Pick<typeof db, 'select' | 'insert'>,
+  runId: string,
+  args: RunArgs,
+  prepared: PreparedFileDelivery,
+  createdAt: number,
+): MessageRecord | undefined {
+  const trigger = tx.select({ parts: schema.messages.parts }).from(schema.messages).where(and(
+    eq(schema.messages.id, args.triggerMessageId),
+    eq(schema.messages.conversationId, args.conversationId),
+    eq(schema.messages.role, 'user'),
+    eq(schema.messages.status, 'complete'),
+  )).get()
+  const part = trigger?.parts[0]
+  if (trigger?.parts.length !== 1 || part?.type !== 'text' || part.content !== prepared.sourceText) return
+
+  const workspace = getCurrentDeliveryWorkspace(tx, prepared.workspace)
+  const sameWorkspace = workspace && (!prepared.root || deliveryWorkspaceIdentityMatches(workspace, prepared.root))
+  const checks = sameWorkspace ? prepared.checks : unverifiedFileDelivery(
+    prepared.checks, prepared.intent, '工作目录绑定在运行期间发生变化。',
+  )
+  const message: MessageRecord = {
+    id: newMessageId(),
+    conversationId: args.conversationId,
+    role: 'system',
+    agentId: null,
+    parts: [
+      ...(prepared.scopeNote ? [{ type: 'text' as const, content: prepared.scopeNote }] : []),
+      { type: 'file_delivery_checks', checks },
+    ],
+    status: 'complete',
+    parentMessageId: args.triggerMessageId,
+    mentionedAgentIds: [],
+    runId,
+    usage: null,
+    createdAt,
+  }
+  tx.insert(schema.messages).values(message).run()
+  return message
 }
 
 function persistBoundDelivery(
@@ -2263,9 +2561,13 @@ async function buildAdapterInput(
   systemPromptOverride: string | undefined,
   attachments: AdapterAttachment[],
 ): Promise<AdapterInput> {
-  const effectiveCwd = getEffectiveCwd(workspace)
+  const isolated = Boolean(args.isolatedWorkspaceBinding)
+  const effectiveCwd = isolated ? ISOLATED_WORKSPACE_PATH : getEffectiveCwd(workspace)
   const baseSystemPrompt = systemPromptOverride ?? agent.systemPrompt
-  let systemPromptWithWorkspace = buildWorkspaceContextBlock(workspace) + '\n\n' + baseSystemPrompt
+  const workspaceContext = isolated
+    ? '<workspace_info><cwd>/workspace</cwd><mode>isolated</mode><note>Use the offline task copy. The Hub reviews the final file changes before applying them to the source project.</note></workspace_info>'
+    : buildWorkspaceContextBlock(workspace)
+  let systemPromptWithWorkspace = workspaceContext + '\n\n' + baseSystemPrompt
   const toolGuidance = buildAgentHubToolGuidance(agent, toolNames, workspace)
   if (toolGuidance) systemPromptWithWorkspace += '\n\n' + toolGuidance
 
@@ -2274,7 +2576,7 @@ async function buildAdapterInput(
   // - claude-code：解析后交给 SDK 原生渐进披露（adapter 物化 .claude/skills + options.skills），不注入文本。
   // - custom / codex / mock：catalog + 短 skill 内联 文本注入；custom/codex 提供 load_skill 按需取长 skill。
   // 接在工具指导之后、历史预算计算之前（计入 promptEstimate，让历史相应压缩）。缺失/禁用 id 静默跳过。
-  const effectiveSkills = await resolveEffectiveSkills({ skillIds: agent.skillIds }).catch((err) => {
+  const effectiveSkills = isolated ? [] : await resolveEffectiveSkills({ skillIds: agent.skillIds }).catch((err) => {
     console.warn('[agent-runner] skill resolve failed; continuing without skills', err)
     return [] as Awaited<ReturnType<typeof resolveEffectiveSkills>>
   })
@@ -2316,9 +2618,7 @@ async function buildAdapterInput(
     effectiveToolNames = [...toolNames, LOAD_SKILL_TOOL_NAME]
   }
 
-  const ordinaryCustom = agent.adapterName === 'custom'
-    && !args.overridePrompt && !args.parentRunId && !agent.isOrchestrator
-    && !args.overrideSystemPrompt && args.overrideToolNames === undefined && !args.requireTaskReport
+  const ordinaryCustom = isOrdinaryCustomRun(agent, args)
   effectiveToolNames = effectiveToolNames.filter((name) => name !== SEARCH_CONVERSATION_HISTORY_TOOL_NAME)
   if (ordinaryCustom) effectiveToolNames.push(SEARCH_CONVERSATION_HISTORY_TOOL_NAME)
 
@@ -2342,7 +2642,7 @@ async function buildAdapterInput(
   // Orchestrator 分派的子 agent（args.overridePrompt 已带 spec 06 的隔离上下文：
   // recent_conversation + pinned + artifacts + task）跳过历史注入，不再重复塞一份——
   // 既省 token，也守住 spec 06「子 agent 不看完整群聊历史」的隔离原则。普通会话轮次才注入。
-  if (agent.adapterName === 'custom' && !args.overridePrompt) {
+  if (agent.adapterName === 'custom' && !args.overridePrompt && !isolated) {
     // 群聊（>1 agent）：history 里别 agent 的发言会被序列化成 `[名字] ...` 的 user 消息
     // （见 conversation-context.ts:renderOtherAgentAsUser）。在 system prompt 末尾追加一段说明，
     // 让当前 agent 正确解读这套前缀语义、不把别人的话当成自己的输出。先 append 再算预算，

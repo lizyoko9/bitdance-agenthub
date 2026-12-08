@@ -14,6 +14,7 @@ const SendBody = z
     parentMessageId: z.string().optional(),
     attachmentIds: z.array(z.string()).optional(),
     deliveryValidationRevisionId: z.string().min(1).max(128).optional(),
+    isolatedWorkspace: z.literal(true).optional(),
   })
   .refine(
     (d) => d.content.trim().length > 0 || (d.attachmentIds && d.attachmentIds.length > 0),
@@ -33,13 +34,14 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
   if (!parsed.success) {
     return NextResponse.json({ error: 'Invalid body', issues: parsed.error.issues }, { status: 400 })
   }
-  if (parsed.data.deliveryValidationRevisionId) {
+  if (parsed.data.deliveryValidationRevisionId || parsed.data.isolatedWorkspace) {
+    const requestName = parsed.data.isolatedWorkspace ? '隔离任务' : '正式交付请求'
     const origin = req.headers.get('origin')
     if (req.headers.get('sec-fetch-site') === 'cross-site' || (origin && origin !== new URL(req.url).origin)) {
-      return NextResponse.json({ error: '正式交付请求须来自当前应用' }, { status: 403 })
+      return NextResponse.json({ error: `${requestName}须来自当前应用` }, { status: 403 })
     }
     if (req.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
-      return NextResponse.json({ error: '正式交付请求需要 application/json' }, { status: 415 })
+      return NextResponse.json({ error: `${requestName}需要 application/json` }, { status: 415 })
     }
   }
 
@@ -51,6 +53,7 @@ export async function POST(req: NextRequest, ctx: RouteContext) {
       parentMessageId: parsed.data.parentMessageId,
       attachmentIds: parsed.data.attachmentIds,
       deliveryValidationRevisionId: parsed.data.deliveryValidationRevisionId,
+      isolatedWorkspace: parsed.data.isolatedWorkspace,
     })
     return NextResponse.json(result, { status: 202 })
   } catch (err) {

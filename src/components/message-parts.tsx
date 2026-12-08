@@ -106,6 +106,8 @@ function PartRenderer({
       return <DeployCandidatesPart conversationId={conversationId} candidates={part.candidates} />
     case 'delivery_acceptance':
       return <DeliveryAcceptancePart acceptance={part.acceptance} />
+    case 'file_delivery_checks':
+      return <FileDeliveryChecksPart checks={part.checks} />
     case 'image_attachment':
     case 'file_attachment':
       return (
@@ -133,6 +135,77 @@ const DELIVERY_ACCEPTANCE_LABELS = {
   not_run: '未执行交付验收',
 }
 
+const FILE_CHECK_FORMATS = { json: 'JSON', markdown: 'Markdown', text: '文本' }
+const FILE_FORMAT_STATUSES = { pass: '格式检查通过', fail: '格式检查失败', unverified: '格式未验证' }
+const FILE_DELIVERY_STATUSES = { pass: '交付检查通过', fail: '交付检查失败', unverified: '交付未验证' }
+const FILE_VERIFICATION_STATUSES = { pass: '核查通过', fail: '核查失败', unverified: '核查未验证' }
+const FILE_CHANGES = {
+  created: '运行期间出现新文件',
+  changed: '运行期间内容有变化',
+  unchanged: '内容与运行前相同',
+  unverified: '内容变化未验证',
+  not_required: '核查现有文件',
+}
+
+function FileDeliveryChecksPart({ checks }: {
+  checks: Extract<MessagePart, { type: 'file_delivery_checks' }>['checks']
+}) {
+  return (
+    <section aria-label="交付文件检查" className="space-y-1.5 text-sm">
+      <p className="font-medium">交付文件检查</p>
+      <ul className="space-y-1.5">
+        {checks.map((check) => {
+          const { evidence, formatStatus, requirements, status } = check
+          const issues = requirements?.filter((requirement) => requirement.status !== 'pass') ?? []
+          const passed = (requirements?.length ?? 0) - issues.length
+          const labels = evidence?.intent === 'verify'
+            ? FILE_VERIFICATION_STATUSES
+            : evidence ? FILE_DELIVERY_STATUSES : FILE_FORMAT_STATUSES
+          return (
+            <li key={check.path} className="space-y-1 rounded-md border px-2 py-1.5 text-xs">
+              <code className="block break-all">{check.path}</code>
+              <p className={cn('text-muted-foreground', status === 'fail' && 'text-destructive')}>
+                {evidence ? labels[status] : `${FILE_CHECK_FORMATS[check.format]} · ${labels[status]}`}
+              </p>
+              {evidence && (
+                <p className="text-muted-foreground">
+                  {FILE_CHANGES[evidence.change]}
+                  {evidence.write === 'verified' && ' · 本轮写入已核实'}
+                  {evidence.write === 'unverified' && ' · 写入来源未验证'}
+                </p>
+              )}
+              {formatStatus && (
+                <p className={cn('text-muted-foreground', formatStatus === 'fail' && 'text-destructive')}>
+                  {FILE_CHECK_FORMATS[check.format]} · {FILE_FORMAT_STATUSES[formatStatus]}
+                </p>
+              )}
+              {check.reason && <p className="whitespace-pre-wrap break-words text-muted-foreground">{check.reason}</p>}
+              {passed > 0 && <p className="text-muted-foreground">{passed} 项内容要求通过</p>}
+              {issues.length > 0 && (
+                <ul aria-label="内容要求" className="space-y-1 border-t pt-1">
+                  {issues.map((requirement, index) => (
+                    <li key={index} className="break-words">
+                      <p className={cn(requirement.status === 'fail' && 'text-destructive')}>
+                        {requirement.status === 'fail' ? '不满足' : '未验证'} · {requirement.requirement}
+                      </p>
+                      {requirement.location && <code className="block break-all text-muted-foreground">{requirement.location}</code>}
+                      <div className="text-muted-foreground">
+                        {requirement.expected != null && <p className="whitespace-pre-wrap">预期 {requirement.expected}</p>}
+                        {requirement.observed != null && <p className="whitespace-pre-wrap">实际 {requirement.observed}</p>}
+                        {requirement.reason && <p className="whitespace-pre-wrap">{requirement.reason}</p>}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </section>
+  )
+}
+
 function DeliveryAcceptancePart({ acceptance }: {
   acceptance: Extract<MessagePart, { type: 'delivery_acceptance' }>['acceptance']
 }) {
@@ -154,7 +227,7 @@ function DeliveryAcceptancePart({ acceptance }: {
         <ul className="space-y-2">
           {issues.map((check, index) => (
             <li key={`${check.ruleId}/${index}`} className="space-y-1 rounded-md border px-2 py-1.5 text-xs">
-              <p className="break-words">{check.status === 'fail' ? '失败' : '未验证'} · {check.ruleId}</p>
+              <p className="break-words">{check.status === 'fail' ? '失败' : '未验证'} · {check.ruleId === 'run:production' ? '本轮产出' : check.ruleId}</p>
               {check.location && <code className="block break-all">{check.location}</code>}
               {check.reason && <p className="whitespace-pre-wrap break-words text-muted-foreground">{check.reason}</p>}
               {check.expected && <p className="break-words">预期：{check.expected}</p>}

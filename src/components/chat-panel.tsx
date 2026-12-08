@@ -8,11 +8,9 @@ import { AgentInfoPopover } from '@/components/agent-info-popover'
 import { AskUserQuestionDialog } from '@/components/ask-user-question-dialog'
 import { ArtifactLibrary } from '@/components/artifact-library'
 import { ConversationOutline } from '@/components/conversation-outline'
-import { ConversationMemoryDialog } from '@/components/conversation-memory-dialog'
-import { ConversationSkillCandidatesDialog } from '@/components/conversation-skill-candidates-dialog'
-import { DeliveryValidationDialog } from '@/components/delivery-validation-dialog'
 import { FileLibraryDialog } from '@/components/file-library-dialog'
 import { FileTab } from '@/components/file-tab'
+import { IsolatedWorkspaceReview } from '@/components/isolated-workspace-review'
 import { PendingWriteDiffTab } from '@/components/pending-write-diff-tab'
 import { PendingBashCommandsPanel } from '@/components/pending-bash-commands-panel'
 import { PendingWritesPanel } from '@/components/pending-writes-panel'
@@ -172,9 +170,7 @@ export function ChatPanel() {
             <FolderOpen className="size-4" />
           </Button>
           <ConversationOutline conversationId={conv.id} />
-          <DeliveryValidationDialog key={conv.id} conversationId={conv.id} />
-          <ConversationMemoryDialog key={`memory:${conv.id}`} conversationId={conv.id} />
-          <ConversationSkillCandidatesDialog key={`skills:${conv.id}`} conversationId={conv.id} />
+          {conv.workspaceMode === 'local' && <IsolatedWorkspaceReview key={`review:${conv.id}`} conversationId={conv.id} />}
           <Button
             size="icon-sm"
             variant="ghost"

@@ -4,6 +4,7 @@ import {
   Archive,
   AlertTriangle,
   Bot,
+  Box,
   CircleHelp,
   Download,
   Paperclip,
@@ -22,7 +23,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { AgentAvatar } from '@/components/agent-avatar'
 import { AttachmentChip, PendingAttachmentChip } from '@/components/attachment-chip'
-import { DeliveryAcceptancePicker, type DeliveryAcceptanceChoice } from '@/components/delivery-acceptance-picker'
 import { QuotedMessage } from '@/components/quoted-message'
 import { SlashCommandHelpDialog } from '@/components/slash-command-help-dialog'
 import { SlashCommandMenu, type SlashCommandItem } from '@/components/slash-command-menu'
@@ -197,6 +197,26 @@ function renderMessagePartForExport(part: MessageRow['parts'][number]): string {
           check.status, check.ruleId, check.location, check.reason, check.expected, check.observed,
         ].filter(Boolean).join(' · ')),
       ].join('\n')
+    case 'file_delivery_checks':
+      return [
+        'File checks',
+        ...part.checks.flatMap((check) => {
+          const { evidence, formatStatus, requirements } = check
+          return [
+            [check.path, check.format, evidence ? `Result ${check.status}` : `Format check ${check.status}`]
+              .join(' · '),
+            ...(evidence ? [`  Intent ${evidence.intent} · Content ${evidence.change} · Run write ${evidence.write}`] : []),
+            ...(formatStatus ? [`  Format check ${formatStatus}`] : []),
+            ...(evidence?.beforeSha256 ? [`  Before SHA-256 ${evidence.beforeSha256}`] : []),
+            ...(check.sha256 ? [`  Snapshot SHA-256 ${check.sha256}`] : []),
+            ...(check.reason ? [`  ${check.reason}`] : []),
+            ...(requirements ?? []).map(({ requirement, status, location, expected, observed, reason }) => '  ' + [
+              status, requirement, location, expected != null ? `Expected ${expected}` : undefined,
+              observed != null ? `Observed ${observed}` : undefined, reason,
+            ].filter(Boolean).join(' · ')),
+          ]
+        }),
+      ].join('\n')
     case 'image_attachment':
     case 'file_attachment':
       return `[Attachment: ${part.fileName} (${part.attachmentId}, ${part.mimeType}, ${part.size} bytes)]`
@@ -258,16 +278,9 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
   const [clearingHistory, setClearingHistory] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [sending, setSending] = useState(false)
+  const [isolatedRequest, setIsolatedRequest] = useState<{ conversationId: string; error?: string } | null>(null)
   const [aborting, setAborting] = useState(false)
   const [uploading, setUploading] = useState<Array<{ tempId: string; name: string }>>([])
-  const [delivery, setDelivery] = useState<{
-    conversationId: string
-    choice: DeliveryAcceptanceChoice | null
-    error?: string
-  }>({ conversationId, choice: null })
-  if (delivery.conversationId !== conversationId) {
-    setDelivery({ conversationId, choice: null })
-  }
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -308,8 +321,10 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
 
   const isGroup = conversation?.mode === 'group'
   const producer = conversation?.agentIds.length === 1 && agents[conversation.agentIds[0]]
-  const canBindDelivery = conversation?.mode === 'single' && !!producer && !producer.isOrchestrator
-  const deliveryChoice = canBindDelivery && delivery.conversationId === conversationId ? delivery.choice : null
+  const canRunIsolated = conversation?.mode === 'single' && producer && !producer.isOrchestrator &&
+    producer.adapterName === 'custom' && conversation.workspaceMode === 'local' && !!conversation.workspaceBoundPath
+  const isolatedOptionConflict = !!replyTargetId || !!pendingQuote ||
+    mentionedIds.length > 0 || pending.length > 0 || uploading.length > 0
 
   // 可被 @ 的 agent：群聊里所有成员，包含 Orchestrator
   // (@ Orchestrator 是合法语义：用户明确请求 Orchestrator 接手)
@@ -461,6 +476,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value
     setContent(value)
+    if (isolatedRequest?.conversationId === conversationId && isolatedRequest.error) setIsolatedRequest(null)
     updateInputTriggers(value, e.target.selectionStart)
   }
 
@@ -532,10 +548,6 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
     if (replyTargetId) setReplyTarget(conversationId, null)
   }
 
-  const clearDeliveryChoice = () => {
-    setDelivery((current) => current.conversationId === conversationId ? { conversationId, choice: null } : current)
-  }
-
   const executeExportCommand = async () => {
     if (exporting) return
     clearSlashCommandInput()
@@ -563,7 +575,6 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       const result = await clearConversationHistoryAPI(conversationId)
       clearConversationHistory(conversationId, result.conversation)
       clearComposerDraft()
-      clearDeliveryChoice()
       setClearHistoryOpen(false)
     } catch (err) {
       console.error('[MessageInput] clear history failed', err)
@@ -607,7 +618,6 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       const result = await sendMessageAPI(conversationId, { content: '/deploy' })
       replaceLocalMessageId(tempId, result.messageId)
       upsertReturnedMessages(result.messages)
-      clearDeliveryChoice()
     } catch (err) {
       console.error('[MessageInput] deploy failed', err)
     } finally {
@@ -757,31 +767,6 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       attachmentIds: pending.map((a) => a.id),
     }
 
-    if (deliveryChoice) {
-      setSending(true)
-      setDelivery({ conversationId, choice: deliveryChoice })
-      try {
-        const result = await sendMessageAPI(conversationId, {
-          ...request,
-          deliveryValidationRevisionId: deliveryChoice.id,
-        })
-        if (!useAppStore.getState().messages[result.messageId]) {
-          addLocalUserMessage({ ...localMessage, tempId: result.messageId })
-        }
-        upsertReturnedMessages(result.messages)
-        if (useAppStore.getState().activeConversationId === conversationId) clearComposerDraft()
-        clearDeliveryChoice()
-      } catch (cause) {
-        setDelivery((current) => current.conversationId === conversationId ? {
-          ...current,
-          error: cause instanceof Error ? cause.message : '交付请求发送失败',
-        } : current)
-      } finally {
-        setSending(false)
-      }
-      return
-    }
-
     const tempId = `temp_${nanoid()}`
     addLocalUserMessage({ ...localMessage, tempId })
     setContent('')
@@ -811,6 +796,31 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       await Promise.allSettled(runningRuns.map((r) => abortRun(r.id)))
     } finally {
       setAborting(false)
+    }
+  }
+
+  const isolatedDisabled = !content.trim() || sending || isRunning || !!planReview || isolatedOptionConflict ||
+    slashCommands.some((command) => command.command === content.trim())
+
+  const submitIsolated = async () => {
+    if (!canRunIsolated || isolatedDisabled) return
+    const text = content.trim()
+    setIsolatedRequest({ conversationId })
+    setSending(true)
+    try {
+      const result = await sendMessageAPI(conversationId, { content: text, isolatedWorkspace: true })
+      if (!useAppStore.getState().messages[result.messageId]) {
+        addLocalUserMessage({ tempId: result.messageId, conversationId, content: text, mentionedAgentIds: [] })
+      }
+      upsertReturnedMessages(result.messages)
+      if (useAppStore.getState().activeConversationId === conversationId) clearComposerDraft()
+      setIsolatedRequest((current) => current?.conversationId === conversationId ? null : current)
+    } catch (cause) {
+      setIsolatedRequest((current) => current?.conversationId === conversationId ? {
+        conversationId, error: cause instanceof Error ? cause.message : '隔离任务启动失败',
+      } : current)
+    } finally {
+      setSending(false)
     }
   }
 
@@ -999,19 +1009,8 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
         </div>
       )}
 
-      {canBindDelivery && !planReview && (
-        <div className="mb-1.5 space-y-1">
-          <DeliveryAcceptancePicker
-            key={conversationId}
-            conversationId={conversationId}
-            choice={deliveryChoice}
-            disabled={sending || composerLocked}
-            onChange={(choice) => setDelivery({ conversationId, choice })}
-          />
-          {delivery.conversationId === conversationId && delivery.error && (
-            <p role="alert" className="break-words text-xs text-destructive">{delivery.error}</p>
-          )}
-        </div>
+      {isolatedRequest?.conversationId === conversationId && isolatedRequest.error && (
+        <p role="alert" className="mb-1.5 break-words text-xs text-destructive">{isolatedRequest.error}</p>
       )}
 
       <div className="flex items-center gap-2">
@@ -1032,7 +1031,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
                   : '输入消息，Enter 发送，Shift+Enter 换行'
           }
           className="min-h-[44px] max-h-40 resize-none"
-          disabled={composerLocked || (sending && !!deliveryChoice)}
+          disabled={composerLocked || (sending && isolatedRequest?.conversationId === conversationId)}
         />
 
         {/* 文件上传 */}
@@ -1083,6 +1082,20 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
             )}
           </Button>
         </div>
+        {canRunIsolated && !composerLocked && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void submitIsolated()}
+            disabled={isolatedDisabled}
+            title={isolatedOptionConflict ? '先移除附件、引用或指定的 Agent' : '在隔离副本执行，完成后统一审核变更'}
+            data-testid="composer-send-isolated"
+          >
+            <Box className="size-4" />
+            {sending && isolatedRequest?.conversationId === conversationId ? '正在启动…' : '隔离执行'}
+          </Button>
+        )}
         {composerLocked ? (
           <Button
             onClick={() => void abortAll()}

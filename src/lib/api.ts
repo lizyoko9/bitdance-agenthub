@@ -19,6 +19,7 @@ import type {
   PendingWrite,
 } from '@/shared/types'
 import type { AgentConfigDraft, AgentDraftRequest } from '@/shared/agent-builder-config'
+import type { IsolatedChangesetSummary, IsolatedChangesetView } from '@/shared/isolated-workspace'
 
 export interface ArtifactListItem {
   id: string
@@ -587,6 +588,7 @@ export interface SendMessageBody {
   parentMessageId?: string
   attachmentIds?: string[]
   deliveryValidationRevisionId?: string
+  isolatedWorkspace?: true
 }
 
 export interface SendMessageResult {
@@ -607,6 +609,43 @@ export async function sendMessage(
       body: JSON.stringify(body),
     }),
   )
+}
+
+function isolatedWorkspaceUrl(conversationId: string) {
+  return `/api/conversations/${encodeURIComponent(conversationId)}/isolated-workspace`
+}
+
+export async function fetchIsolatedReviews(conversationId: string, signal: AbortSignal) {
+  return json<{ reviews: IsolatedChangesetSummary[]; publicationPendingRunIds: string[] }>(
+    fetch(isolatedWorkspaceUrl(conversationId), { signal }),
+  )
+}
+
+export async function fetchIsolatedReviewFile(conversationId: string, runId: string, path: string, signal: AbortSignal) {
+  const query = new URLSearchParams({ reviewId: runId, path })
+  const { review } = await json<{ review: IsolatedChangesetView }>(
+    fetch(`${isolatedWorkspaceUrl(conversationId)}?${query}`, { signal }),
+  )
+  return review
+}
+
+export async function decideIsolatedReview(
+  conversationId: string,
+  review: Pick<IsolatedChangesetSummary, 'runId' | 'digest'>,
+  action: 'apply' | 'reject',
+) {
+  const res = await fetch(isolatedWorkspaceUrl(conversationId), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reviewId: review.runId, digest: review.digest, action }),
+  })
+  const data = await res.json().catch(() => ({})) as {
+    review?: IsolatedChangesetView; publicationPending?: boolean; error?: string
+  }
+  if ((res.ok || res.status === 409) && data.review) {
+    return { review: data.review, publicationPending: data.publicationPending === true, error: data.error }
+  }
+  throw new Error(data.error ?? '无法确认审核结果，请刷新审核状态')
 }
 
 export type DeployConversationResult =

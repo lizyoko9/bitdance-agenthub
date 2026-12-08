@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { constants, type BigIntStats } from 'node:fs'
+import { constants, lstatSync, realpathSync, type BigIntStats } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -30,6 +30,18 @@ type Capture = {
   probe?: Probe
 }
 
+export interface DeliveryWorkspaceIdentity {
+  physicalPath: string
+  device: bigint
+  inode: bigint
+  mode: bigint
+}
+
+interface DeliverySnapshotSet {
+  snapshots: Record<string, DeliverySnapshot>
+  root?: DeliveryWorkspaceIdentity
+}
+
 function isMissing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
@@ -49,6 +61,15 @@ function pathSegments(relative: string): string[] {
   return segments
 }
 
+export function isDeliverySnapshotPath(relative: string): boolean {
+  try {
+    pathSegments(relative)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function sameIdentity(a: BigIntStats, b: BigIntStats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode
 }
@@ -59,6 +80,27 @@ function sameFile(a: BigIntStats, b: BigIntStats): boolean {
 
 function samePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+export function sameDeliveryWorkspaceIdentity(
+  a: DeliveryWorkspaceIdentity,
+  b: DeliveryWorkspaceIdentity,
+): boolean {
+  return samePath(a.physicalPath, b.physicalPath) && a.device === b.device && a.inode === b.inode && a.mode === b.mode
+}
+
+function workspaceIdentity(physicalPath: string, stats: BigIntStats): DeliveryWorkspaceIdentity {
+  return { physicalPath, device: stats.dev, inode: stats.ino, mode: stats.mode }
+}
+
+export function deliveryWorkspaceIdentityMatches(workspace: WorkspaceRow, expected: DeliveryWorkspaceIdentity): boolean {
+  try {
+    const workspacePath = path.resolve(getEffectiveCwd(workspace))
+    const stats = lstatSync(workspacePath, { bigint: true })
+    return stats.isDirectory() && sameDeliveryWorkspaceIdentity(expected, workspaceIdentity(realpathSync(workspacePath), stats))
+  } catch {
+    return false
+  }
 }
 
 async function readTree(root: string, parts: string[]): Promise<Probe> {
@@ -158,6 +200,14 @@ export async function captureDeliverySnapshots(
   inputs: readonly DeliveryValidationInput[],
   signal?: AbortSignal,
 ): Promise<Record<string, DeliverySnapshot>> {
+  return (await captureDeliverySnapshotsWithRoot(workspace, inputs, signal)).snapshots
+}
+
+export async function captureDeliverySnapshotsWithRoot(
+  workspace: WorkspaceRow,
+  inputs: readonly DeliveryValidationInput[],
+  signal?: AbortSignal,
+): Promise<DeliverySnapshotSet> {
   if (inputs.length > MAX_DELIVERY_INPUTS || new Set(inputs.map(input => input.alias)).size !== inputs.length ||
       inputs.some(input => !aliasPattern.test(input.alias))) throw new Error('Validation inputs exceed their scope or bounds')
   signal?.throwIfAborted()
@@ -171,7 +221,7 @@ export async function captureDeliverySnapshots(
     physicalRoot = await realpath(root)
   } catch (error) {
     const reason = error instanceof UnsafeSnapshot ? error.message : 'Workspace root is unavailable'
-    return Object.fromEntries(inputs.map(input => [input.alias, unavailable(reason).snapshot]))
+    return { snapshots: Object.fromEntries(inputs.map(input => [input.alias, unavailable(reason).snapshot])) }
   }
   const verifyRoot = async () => {
     if (!sameIdentity(rootStats, await lstat(root, { bigint: true })) || !samePath(await realpath(root), physicalRoot)) {
@@ -204,5 +254,15 @@ export async function captureDeliverySnapshots(
       captures[input.alias] = unavailable(error instanceof UnsafeSnapshot ? error.message : 'Input became unavailable during capture')
     }
   }
-  return Object.fromEntries(inputs.map(input => [input.alias, captures[input.alias].snapshot]))
+  try {
+    await verifyRoot()
+  } catch (error) {
+    const reason = error instanceof UnsafeSnapshot ? error.message : 'Workspace root became unavailable during capture'
+    return { snapshots: Object.fromEntries(inputs.map(input => [input.alias, unavailable(reason).snapshot])) }
+  }
+  signal?.throwIfAborted()
+  return {
+    root: workspaceIdentity(physicalRoot, rootStats),
+    snapshots: Object.fromEntries(inputs.map(input => [input.alias, captures[input.alias].snapshot])),
+  }
 }

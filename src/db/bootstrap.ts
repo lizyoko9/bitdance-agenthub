@@ -78,6 +78,7 @@ const DDL: string[] = [
     status TEXT NOT NULL,
     parent_message_id TEXT,
     delivery_validation_revision_id TEXT,
+    isolated_workspace_binding TEXT,
     mentioned_agent_ids TEXT NOT NULL DEFAULT '[]',
     run_id TEXT,
     usage TEXT,
@@ -216,6 +217,8 @@ const DDL: string[] = [
     label TEXT NOT NULL,
     content TEXT NOT NULL,
     source_message_id TEXT,
+    automatic_fact_key TEXT,
+    source_excerpt TEXT,
     expires_at INTEGER,
     state TEXT NOT NULL,
     created_at INTEGER NOT NULL
@@ -279,6 +282,7 @@ function ensureSchema(sqlite: Database.Database): void {
   }
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN companion_mode TEXT NOT NULL DEFAULT 'off'`)
   safeAlter(sqlite, `ALTER TABLE messages ADD COLUMN delivery_validation_revision_id TEXT`)
+  safeAlter(sqlite, `ALTER TABLE messages ADD COLUMN isolated_workspace_binding TEXT`)
   safeAlter(sqlite, `ALTER TABLE agent_runs ADD COLUMN delivery_acceptance TEXT`)
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN mobile_device_token TEXT`)
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN deployment_publish_enabled INTEGER NOT NULL DEFAULT 0`)
@@ -289,6 +293,10 @@ function ensureSchema(sqlite: Database.Database): void {
   safeAlter(sqlite, `ALTER TABLE skills ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
   safeAlter(sqlite, `ALTER TABLE skills ADD COLUMN source_uri TEXT`)
   safeAlter(sqlite, `ALTER TABLE skills ADD COLUMN is_global_default INTEGER NOT NULL DEFAULT 0`)
+  safeAlter(sqlite, `ALTER TABLE stable_memory_revisions ADD COLUMN automatic_fact_key TEXT`)
+  safeAlter(sqlite, `ALTER TABLE stable_memory_revisions ADD COLUMN source_excerpt TEXT`)
+  sqlite.exec(`CREATE UNIQUE INDEX IF NOT EXISTS uidx_stable_memory_automatic_source
+    ON stable_memory_revisions(conversation_id, automatic_fact_key, source_message_id)`)
   // 已存在的内置 skill（Phase 2 早期 seed，无 source 列）回填为 builtin，避免被默认 'user' 误标。
   sqlite.exec(`UPDATE skills SET source = 'builtin' WHERE is_builtin = 1 AND source != 'builtin'`)
 }
