@@ -28,6 +28,7 @@ type MessagePart =
   | { type: 'deploy_status'; deployment: DeployStatusRecord }
   | { type: 'deploy_candidates'; candidates: DeployCandidateRecord[] }
   | { type: 'delivery_acceptance'; acceptance: DeliveryRunAcceptance }
+  | { type: 'file_delivery_checks'; checks: FileDeliveryCheck[] }
   | { type: 'image_attachment';
       attachmentId: string; fileName: string; size: number; mimeType: string }
   | { type: 'file_attachment';
@@ -41,6 +42,8 @@ type MessagePart =
 ## Part 详解
 
 正式交付的 `delivery_acceptance` 是 Hub 写入的系统消息 part。内容包含规则版本、验收状态、可选回执 ID、检查细节或未验证原因。前端在对话内展示，通过普通消息快照恢复。该 part 为一次性结果，见 Spec 17。
+
+普通任务的 `file_delivery_checks` 是 Hub 写入的一次性系统消息 part。每个文件结果包含路径、格式、整体检查状态，以及可用的最终快照哈希和原因。新增的 `evidence` 记录任务意图、执行前哈希、内容变化与可验证的写入，`formatStatus` 和 `requirements` 保留各自检查结果。旧消息可以只有早期的格式检查字段。回执随本轮 Run 和用户消息保存，通过 SSE 和普通消息快照展示，见 Spec 17。
 
 ### 1. `text`
 
