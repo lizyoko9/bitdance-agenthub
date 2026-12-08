@@ -358,7 +358,9 @@ app_settings ──(独立，无外键)── 单行表，与任何业务表都�
 
 ## 迁移规范
 
-**开发期**：直接 `pnpm db:push` 让 drizzle-kit 推 schema 到 SQLite。**注意**：drizzle-kit 对带 FK 的列类型变更有时会失败（SQLite 限制），此时写一次性 ALTER TABLE 脚本，命名格式 `src/db/migrate-<topic>.ts`（如 `migrate-add-read-attachment.ts`），用 `tsx src/db/migrate-xxx.ts` 跑。这些脚本跑完不删除（留作历史 + 用 `IF NOT EXISTS` 可重入）。
+**开发期**：`pnpm db:push` 使用 Electron 的 SQLite 驱动，在一个事务中按 `src/db/schema.ts` 补齐表、列和索引。目标为 `AGENTHUB_DATA_DIR/agenthub.db`，默认目录是 `.agenthub-data`。命令只同步结构，保留原有记录、全文索引及触发器；单列主键、布尔默认值和内联唯一约束兼容早期应用建库写法。已有列或同名索引的定义冲突、唯一约束无法满足时，整批回滚，命令以失败退出。
+
+删除、重命名、修改类型、重建约束等操作需要显式迁移；开发者应在 `src/db/migrate-<topic>.ts` 中写出数据转换和可重入条件。未在 `schema.ts` 中声明的额外表和列保留；同时出现旧列和新列也不会推断改名或搬迁数据。
 
 **启动期自举（首选）**：`src/db/bootstrap.ts` 在每次进程首次初始化 DB 时跑 `CREATE TABLE IF NOT EXISTS` + 幂等 `safeAlter`（ALTER TABLE ADD COLUMN，吞 duplicate-column）+ 内置数据 seed。新增表 / 加列优先走这里（如 `skills` 表 + `agents.skill_ids` 列），免用户手动迁移；打包桌面版首启空 DB 也靠它补齐。**注意**：dev 模式下 bootstrap 在 client 模块首次 init 时跑一次，改完需**重启 `pnpm dev`** 才会应用（HMR 不重跑模块顶层 + globalThis 单例）。
 

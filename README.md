@@ -288,7 +288,7 @@ pnpm test                # Vitest
 pnpm e2e                 # Playwright E2E
 pnpm build               # Next production build under Electron Node ABI
 pnpm start               # Start production server
-pnpm db:push             # Apply Drizzle schema
+pnpm db:push             # Add missing Drizzle tables, columns and indexes to the local database
 pnpm db:seed             # Re-seed built-in agents
 pnpm electron:dev        # Desktop development mode
 pnpm electron:build      # Desktop package

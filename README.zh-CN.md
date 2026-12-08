@@ -284,7 +284,7 @@ pnpm test                # Vitest
 pnpm e2e                 # Playwright E2E
 pnpm build               # Electron Node ABI 下的 Next 生产构建
 pnpm start               # 启动生产服务
-pnpm db:push             # 应用 Drizzle schema
+pnpm db:push             # 按 Drizzle schema 补齐本地数据库的表、列和索引
 pnpm db:seed             # 重新 seed 内置 Agent
 pnpm electron:dev        # 桌面开发模式
 pnpm electron:build      # 桌面打包

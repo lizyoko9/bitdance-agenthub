@@ -276,7 +276,7 @@ export const db = drizzle(sqlite, { schema })
 
 ```
 pnpm build       → ensure-electron-sqlite → ELECTRON_RUN_AS_NODE=1 electron node_modules/next/dist/bin/next build
-pnpm db:push     → ensure-electron-sqlite → ELECTRON_RUN_AS_NODE=1 electron node_modules/drizzle-kit/bin.cjs push --force
+pnpm db:push     → ensure-electron-sqlite → ELECTRON_RUN_AS_NODE=1 electron --require tsx/cjs scripts/push-sqlite-schema.ts
 pnpm db:seed     → ensure-electron-sqlite → ELECTRON_RUN_AS_NODE=1 electron node_modules/tsx/dist/cli.mjs src/db/seed.ts
 pnpm dev/test    → ensure-node-sqlite → node/vitest/playwright(纯 Node)
 ```

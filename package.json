@@ -17,7 +17,7 @@
     "e2e:ui": "pnpm sqlite:ensure:node && playwright test --ui",
     "typecheck": "tsc --noEmit",
     "db:generate": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs node_modules/drizzle-kit/bin.cjs generate",
-    "db:push": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs node_modules/drizzle-kit/bin.cjs push --force",
+    "db:push": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs --require tsx/cjs scripts/push-sqlite-schema.ts",
     "db:studio": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs node_modules/drizzle-kit/bin.cjs studio",
     "db:seed": "pnpm sqlite:ensure:electron && node scripts/run-electron-node.mjs node_modules/tsx/dist/cli.mjs src/db/seed.ts",
     "electron:tsc": "tsc -p electron/tsconfig.json",
