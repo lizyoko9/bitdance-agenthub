@@ -298,7 +298,7 @@ pnpm dev/test    → ensure-node-sqlite → node/vitest/playwright(纯 Node)
 
 桌面主进程只加载 Electron、Node 内置模块和 standalone 入口。应用依赖由 standalone 提供。桌面包显式收录生成的服务、运行依赖、静态资源和 Codex MCP 脚本。以后新增需要随包读取的项目文件时，同步更新 `package.json` 的 `build.files`。
 
-macOS 打 DMG 时，`scripts/electron-dmg.mjs` 根据实际应用大小为临时卷预留空间。制包后只读挂载 DMG，对照签名后的源应用核验文件内容、权限和符号链接。制作工具即使返回成功，只要映像中缺少文件，构建也会失败。
+macOS 打 DMG 时，`scripts/electron-dmg.mjs` 检查 Next 生成的模块别名在应用内能否找到对应包，并根据实际应用大小为临时卷预留空间。制包后只读挂载 DMG，对照签名后的源应用核验文件内容、权限和符号链接。制作工具即使返回成功，只要映像中缺少文件，构建也会失败。
 
 ### 6.2 @anthropic-ai/claude-agent-sdk
 
@@ -333,8 +333,8 @@ macOS 打 DMG 时，`scripts/electron-dmg.mjs` 根据实际应用大小为临时
       "!node_modules/**",
       ".next/standalone/server.js",
       ".next/standalone/package.json",
-      ".next/standalone/.next/**",
       ".next/standalone/node_modules/**",
+      ".next/standalone/.next/**",
       ".next/standalone/public/**",
       ".next/standalone/scripts/agenthub-codex-mcp.mjs",
       "LICENSE",
