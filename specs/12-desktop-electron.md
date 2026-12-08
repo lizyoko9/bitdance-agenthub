@@ -296,6 +296,10 @@ pnpm dev/test    → ensure-node-sqlite → node/vitest/playwright(纯 Node)
 
 **asarUnpack: `[".next/standalone/**"]`** 仍然必要（chdir 跨不进 asar 归档，详见 §6.5）。
 
+桌面主进程只加载 Electron、Node 内置模块和 standalone 入口。应用依赖由 standalone 提供。桌面包显式收录生成的服务、运行依赖、静态资源和 Codex MCP 脚本。以后新增需要随包读取的项目文件时，同步更新 `package.json` 的 `build.files`。
+
+macOS 打 DMG 时，`scripts/electron-dmg.mjs` 根据实际应用大小为临时卷预留空间。制包后只读挂载 DMG，对照签名后的源应用核验文件内容、权限和符号链接。制作工具即使返回成功，只要映像中缺少文件，构建也会失败。
+
 ### 6.2 @anthropic-ai/claude-agent-sdk
 
 - SDK 内部 `spawn('claude-code')` 调用 Claude Code CLI 二进制
@@ -326,13 +330,22 @@ pnpm dev/test    → ensure-node-sqlite → node/vitest/playwright(纯 Node)
     ],
     "files": [
       "dist-electron/**",
-      ".next/standalone/**",
+      "!node_modules/**",
+      ".next/standalone/server.js",
+      ".next/standalone/package.json",
+      ".next/standalone/.next/**",
+      ".next/standalone/node_modules/**",
+      ".next/standalone/public/**",
+      ".next/standalone/scripts/agenthub-codex-mcp.mjs",
+      "LICENSE",
       "package.json"
     ],
     "npmRebuild": false,
+    "afterPack": "./scripts/electron-dmg.mjs",
+    "artifactBuildCompleted": "./scripts/electron-dmg.mjs",
     "mac": {
       "category": "public.app-category.developer-tools",
-      "target": [{ "target": "dmg", "arch": ["arm64", "x64"] }],
+      "target": [{ "target": "dmg", "arch": ["arm64"] }],
       "hardenedRuntime": false,
       "gatekeeperAssess": false
     },
