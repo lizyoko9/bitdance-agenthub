@@ -39,6 +39,7 @@ export const agents = sqliteTable('agents', {
   apiBaseUrl: text('api_base_url'),
 
   toolNames: text('tool_names', { mode: 'json' }).$type<string[]>().notNull(),
+  isolatedProjectEdit: integer('isolated_project_edit', { mode: 'boolean' }),
 
   /**
    * 该 agent 选用的 Skill（方法论模块）id 列表。默认空数组。

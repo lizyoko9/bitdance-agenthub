@@ -19,16 +19,19 @@ export interface IsolatedWorker {
 }
 
 const execFileAsync = promisify(execFile)
+export const MAX_ISOLATED_STAGE_FILES = 1000
+export class IsolatedWorkerCleanupError extends Error {}
 const MAX_WORKSPACE_BYTES = 100 * 1024 * 1024
 const WORKSPACE_MOUNT = '/workspace:rw,exec,nosuid,nodev,size=100m,nr_inodes=2048,uid=65532,gid=65532,mode=0755'
 const SCRATCH_MOUNT = '/tmp:rw,exec,nosuid,nodev,size=16m,nr_inodes=1024,mode=1777'
 const MAX_FRAME_BYTES = Math.ceil(MAX_WORKSPACE_BYTES / 3) * 4 + 8192
 const CONTROL_MS = 15_000
 const IMAGE_LABEL = 'io.agenthub.isolated-worker'
+const WORKER_VERSION = 2
 const CAPS = ['CHOWN', 'DAC_OVERRIDE', 'KILL', 'SETGID', 'SETUID']
 
 const FrameSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('ready'), version: z.literal(1) }),
+  z.object({ kind: z.literal('ready'), version: z.literal(WORKER_VERSION) }),
   z.object({ kind: z.literal('ok') }),
   z.object({ kind: z.literal('error'), message: z.string().max(512) }),
   z.object({ kind: z.literal('result'), value: z.unknown() }),
@@ -37,13 +40,24 @@ const FrameSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('sealed') }),
 ])
 
+const OutputStreamFile = z.object({
+  path: z.string().regex(/^\/tmp\/agenthub-output\/(?:[1-9]|1[0-6])\.(?:stdout|stderr)$/),
+  retainedBytes: z.number().int().min(0).max(4 * 1024 * 1024),
+  observedBytes: z.number().int().nonnegative(),
+  complete: z.boolean(),
+})
+
 const BashStatusSchema = z.object({
   cwd: z.string(), command: z.string(), exitCode: z.number().int().nullable(),
   signal: z.string().regex(/^SIG[A-Z0-9]+$/).nullable(),
   timedOut: z.boolean(), aborted: z.boolean(), timeoutMs: z.number().int().positive(),
   stdout: z.string(), stderr: z.string(), output: z.string(), truncated: z.boolean(),
   stdoutTruncated: z.boolean(), stderrTruncated: z.boolean(),
-})
+  outputFiles: z.union([
+    z.object({ status: z.enum(['available', 'partial']), stdout: OutputStreamFile, stderr: OutputStreamFile }),
+    z.object({ status: z.literal('unavailable'), reason: z.enum(['worker_output_quota', 'worker_storage_unavailable']) }),
+  ]).optional(),
+}).refine(value => value.truncated === Boolean(value.outputFiles), 'Missing or unexpected isolated Bash output receipt')
 
 type Frame = z.infer<typeof FrameSchema>
 type DockerSettings = { hostArgs: string[]; image: string; env: NodeJS.ProcessEnv }
@@ -85,12 +99,12 @@ async function verify(settings: DockerSettings, signal?: AbortSignal): Promise<v
       Id: z.string(), Os: z.string(),
       Config: z.object({ Labels: z.record(z.string(), z.string()) }),
     })).length(1).parse(JSON.parse(await docker(settings, ['image', 'inspect', settings.image], signal)))
-    if (image.Id !== settings.image || image.Os !== 'linux' || image.Config.Labels[IMAGE_LABEL] !== '1') {
+    if (image.Id !== settings.image || image.Os !== 'linux' || image.Config.Labels[IMAGE_LABEL] !== String(WORKER_VERSION)) {
       throw new Error('Unexpected worker image')
     }
   } catch {
     signal?.throwIfAborted()
-    throw new Error('Could not verify the local Linux Docker engine and configured isolated worker image')
+    throw new Error('Could not verify the local Linux Docker engine and v2 isolated worker image. Rebuild docker/isolated-worker and set AGENTHUB_ISOLATED_WORKER_IMAGE to its immutable ID.')
   }
 }
 
@@ -99,7 +113,7 @@ export async function verifyIsolatedWorkerAvailable(signal?: AbortSignal): Promi
 }
 
 function containerOptions(name: string, image: string): string[] {
-  return ['create', '--name', name, '--label', IMAGE_LABEL + '=1',
+  return ['create', '--name', name, '--label', IMAGE_LABEL + '=' + WORKER_VERSION,
     '--interactive', '--pull=never', '--network=none', '--ipc=none', '--cgroupns=private',
     '--read-only', '--user=0:0', '--pids-limit=64', '--cpus=1', '--memory=512m',
     '--memory-swap=512m', '--log-driver=none', '--restart=no', '--no-healthcheck', '--security-opt=no-new-privileges',
@@ -136,14 +150,14 @@ async function verifyContainer(settings: DockerSettings, name: string, signal: A
 
 async function removeContainer(settings: DockerSettings, name: string): Promise<void> {
   try {
-    await docker(settings, ['container', 'rm', '--force', name])
-  } catch (error) {
-    if (!/No such (container|object)/i.test(String((error as { stderr?: unknown }).stderr ?? ''))) {
-      throw new Error('Could not verify isolated worker cleanup')
-    }
+    await docker(settings, ['container', 'rm', '--force', name]).catch((error: unknown) => {
+      if (!/No such (container|object)/i.test(String((error as { stderr?: unknown })?.stderr ?? ''))) throw error
+    })
+    const remaining = await docker(settings, ['container', 'ls', '--all', '--filter', `name=^/${name}$`, '--format', '{{.ID}}'])
+    if (remaining.trim()) throw new Error('Isolated worker still exists after removal')
+  } catch (cause) {
+    throw new IsolatedWorkerCleanupError('Could not verify isolated worker cleanup', { cause })
   }
-  const remaining = await docker(settings, ['container', 'ls', '--all', '--filter', `name=^/${name}$`, '--format', '{{.ID}}'])
-  if (remaining.trim()) throw new Error('Isolated worker still exists after removal')
 }
 
 async function* readLines(source: AsyncIterable<Buffer>): AsyncGenerator<Buffer> {
@@ -311,7 +325,7 @@ class DockerWorker implements IsolatedWorker {
 }
 
 export async function startIsolatedWorker(initialFiles: IsolatedFile[], signal: AbortSignal): Promise<IsolatedWorker> {
-  if (initialFiles.length > 1000 || new Set(initialFiles.map(file => file.path)).size !== initialFiles.length
+  if (initialFiles.length > MAX_ISOLATED_STAGE_FILES || new Set(initialFiles.map(file => file.path)).size !== initialFiles.length
     || initialFiles.some(file => !safeRelativePath(file.path) || !Number.isInteger(file.mode) || file.mode < 0 || file.mode > 0o777)
     || initialFiles.reduce((size, file) => size + file.bytes.length, 0) > MAX_WORKSPACE_BYTES) {
     throw new Error('Initial isolated workspace snapshot exceeds its limits or contains unsupported paths')

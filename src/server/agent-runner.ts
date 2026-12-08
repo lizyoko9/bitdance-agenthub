@@ -20,6 +20,7 @@ import type {
 } from '@/shared/types'
 import type { DeliveryReceiptView, DeliveryRunAcceptance } from '@/shared/delivery-validation'
 import type { FileDeliveryCheck, FileDeliveryEvidence, FileDeliveryTarget } from '@/shared/file-delivery-check'
+import { canEditIsolatedProject } from '@/shared/isolated-workspace'
 import { estimateTokens, getModelLimits } from '@/shared/model-registry'
 import { buildSkillContext, skillInlineBudget } from '@/shared/skill-context'
 
@@ -72,6 +73,7 @@ import { newArtifactId, newMessageId, newRunId } from './ids'
 import {
   ISOLATED_WORKSPACE_PATH,
   ISOLATED_WORKSPACE_TOOLS,
+  isIsolatedToolProfile,
   type IsolatedSnapshot,
   type IsolatedToolProfile,
   type IsolatedWorkspaceBinding,
@@ -603,14 +605,15 @@ async function executeIsolatedRun(
     || binding.device !== stored.device || binding.inode !== stored.inode
     || trigger.role !== 'user' || trigger.status !== 'complete' || args.deliveryValidationRevisionId
     || args.parentRunId || args.requireTaskReport || args.overridePrompt || args.overrideSystemPrompt || args.overrideToolNames
-    || (args.isolatedToolProfile !== undefined && args.isolatedToolProfile !== 'bash-only')
-    || agent.adapterName !== 'custom' || agent.isOrchestrator
+    || (args.isolatedToolProfile !== undefined && !isIsolatedToolProfile(args.isolatedToolProfile))
+    || !canEditIsolatedProject(agent)
     || conversation?.mode !== 'single' || conversation.agentIds.length !== 1 || conversation.agentIds[0] !== agent.id) {
     throw new Error('隔离任务的用户请求或执行者绑定无效')
   }
 
   const { assertIsolatedWorkspaceBinding } = await import('./isolated-workspace-session')
   const { captureIsolatedSource, checkIsolatedFileDelivery, recordIsolatedChangeset } = await import('./isolated-changeset')
+  const { IsolatedDeliveryCorrection } = await import('./isolated-delivery-correction')
   const { startIsolatedWorker } = await import('./isolated-worker')
   const deadline = AbortSignal.timeout(10 * 60_000)
   const taskSignal = AbortSignal.any([signal, deadline])
@@ -624,35 +627,53 @@ async function executeIsolatedRun(
   taskSignal.throwIfAborted()
 
   const worker = await startIsolatedWorker(source.files, taskSignal)
+  const plan = trigger.parts.length === 1 && trigger.parts[0].type === 'text' ? selectFileDeliveryPlan(prompt) : undefined
+  let draft: IsolatedSnapshot | undefined
+  const sealDraft = async () => {
+    if (!draft) {
+      draft = await worker.seal(taskSignal)
+      await worker.close()
+    }
+    return draft
+  }
+  let correction: InstanceType<typeof IsolatedDeliveryCorrection> | undefined
   let result: RunExecutionResult
   let snapshot: IsolatedSnapshot
   try {
     const adapter = agentRegistry.getAdapter(agent)
-    const toolNames = args.isolatedToolProfile === 'bash-only' ? ['bash'] : [...ISOLATED_WORKSPACE_TOOLS]
+    const toolNames = args.isolatedToolProfile === 'file-tools-control'
+      ? ISOLATED_WORKSPACE_TOOLS.filter(name => agent.toolNames.includes(name)) : ['bash']
     const input = await buildAdapterInput(
       args, agent, runId, prompt, workspace, toolNames, undefined, [],
     )
     input.executeIsolatedTool = (name, toolArgs, toolSignal) => worker.execute(name, toolArgs, toolSignal)
-    result = await consumeStream(adapter.stream(input, taskSignal), args.agentId, runId)
+    if (plan && toolNames.length === 1 && toolNames[0] === 'bash' && adapter instanceof CustomAgentAdapter) {
+      correction = new IsolatedDeliveryCorrection(source, plan, sealDraft, taskSignal)
+    }
+    const stream = correction && adapter instanceof CustomAgentAdapter
+      ? adapter.stream(input, taskSignal, correction.prepare) : adapter.stream(input, taskSignal)
+    result = await consumeStream(stream, args.agentId, runId)
     taskSignal.throwIfAborted()
-    snapshot = await worker.seal(taskSignal)
+    snapshot = await sealDraft()
+    if (correction) snapshot = await correction.select(snapshot)
   } finally {
+    clearRunToolEvidence(runId)
     try {
       await worker.close()
     } finally {
-      clearRunToolEvidence(runId)
+      await correction?.close()
     }
   }
   taskSignal.throwIfAborted()
-  const plan = trigger.parts.length === 1 && trigger.parts[0].type === 'text' ? selectFileDeliveryPlan(prompt) : undefined
   const checks = plan && checkIsolatedFileDelivery(source, snapshot, plan, taskSignal)
   await recordIsolatedChangeset({ conversationId: args.conversationId, runId, source, snapshot })
+  taskSignal.throwIfAborted()
   return {
     result,
     ...(plan && checks ? {
       files: {
         workspace, sourceText: prompt, intent: plan.intent, checks,
-        scopeNote: '这些结果来自封存的隔离副本。原项目是否已更新，以任务变更审核中的应用状态为准。',
+        scopeNote: (correction?.outcome ?? '') + '这些结果来自封存的隔离副本。原项目是否已更新，以任务变更审核中的应用状态为准。',
       },
     } : {}),
   }
@@ -2568,7 +2589,13 @@ async function buildAdapterInput(
     ? '<workspace_info><cwd>/workspace</cwd><mode>isolated</mode><note>Use the offline task copy. The Hub reviews the final file changes before applying them to the source project.</note></workspace_info>'
     : buildWorkspaceContextBlock(workspace)
   let systemPromptWithWorkspace = workspaceContext + '\n\n' + baseSystemPrompt
-  const toolGuidance = buildAgentHubToolGuidance(agent, toolNames, workspace)
+  const toolGuidance = isolated
+    ? [
+        `This task runs in an offline Linux workspace copy. The complete tool list for this run is: ${toolNames.join(', ')}. Use examples from earlier instructions only when the tool is in this list.`,
+        'Use bash to inspect project files, make edits, and run checks in /workspace. Only reviewed changes can reach the source project.',
+        'Read large files in ranges. If a command preview is truncated, use the returned outputFiles.stdout.path or outputFiles.stderr.path with tail -c, sed -n, or grep -n in the same worker. A partial receipt covers only the retained bytes. If unavailable, report the missing evidence.',
+      ].join('\n')
+    : buildAgentHubToolGuidance(agent, toolNames, workspace)
   if (toolGuidance) systemPromptWithWorkspace += '\n\n' + toolGuidance
 
   // Skill 注入按 adapter 分策略（见 specs/13 + design「2C per-adapter 策略」+「2E 公共池」）：

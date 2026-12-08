@@ -5,6 +5,7 @@ import { db, schema } from '@/db/client'
 import { getWorkspaceForConversation } from '@/server/fs-service'
 import { decideIsolatedChangeset, getIsolatedChangeset, listIsolatedChangesets } from '@/server/isolated-changeset'
 import { getIsolatedProjectArtifactId, publishIsolatedProjectArtifact } from '@/server/isolated-workspace-session'
+import { canEditIsolatedProject } from '@/shared/isolated-workspace'
 
 export const runtime = 'nodejs'
 
@@ -35,8 +36,10 @@ function comesFromCurrentApp(request: Request) {
 }
 
 function reviewableRuns(conversationId: string, runId?: string) {
-  const { agentRuns, messages } = schema
-  return db.select({ id: agentRuns.id, startedAt: agentRuns.startedAt }).from(agentRuns)
+  const { agentRuns, agents, messages } = schema
+  return db.select({ id: agentRuns.id, startedAt: agentRuns.startedAt, adapterName: agents.adapterName,
+    isOrchestrator: agents.isOrchestrator, toolNames: agents.toolNames, isolatedProjectEdit: agents.isolatedProjectEdit }).from(agentRuns)
+    .innerJoin(agents, eq(agentRuns.agentId, agents.id))
     .innerJoin(messages, eq(agentRuns.triggerMessageId, messages.id))
     .where(and(
       eq(agentRuns.conversationId, conversationId),
@@ -123,20 +126,26 @@ export async function POST(request: Request, { params }: RouteContext) {
 
   try {
     const workspace = await getWorkspaceForConversation(id)
-    if (!workspace || !reviewableRuns(id, reviewId).length) {
+    const [producer] = reviewableRuns(id, reviewId)
+    if (!workspace || !producer) {
       return reply({ error: '找不到该隔离任务或其工作区' }, 404)
     }
     const existing = await getIsolatedChangeset(id, reviewId)
     if (!existing) return reply({ error: '找不到该隔离任务的变更审核' }, 404)
     if (existing.digest !== digest) return reply({ review: existing, error: '审核版本已变化，请重新确认' }, 409)
+    const needsWriteGrant = action === 'apply' && existing.status === 'pending'
+    if (needsWriteGrant && !canEditIsolatedProject(producer)) {
+      return reply({ error: '该 Agent 已无项目修改权限，可拒绝这批变更' }, 403)
+    }
     const review = await decideIsolatedChangeset({
       conversationId: id, runId: reviewId, digest, decision: action, workspace,
       authorize: () => {
         const { workspaces } = schema
         const current = db.select({ id: workspaces.id, mode: workspaces.mode, boundPath: workspaces.boundPath })
           .from(workspaces).where(eq(workspaces.conversationId, id)).get()
+        const [run] = reviewableRuns(id, reviewId)
         return !!current && current.id === workspace.id && current.mode === 'local' &&
-          current.boundPath === workspace.boundPath && reviewableRuns(id, reviewId).length === 1
+          current.boundPath === workspace.boundPath && !!run && (!needsWriteGrant || canEditIsolatedProject(run))
       },
     })
     if (action === 'apply' && review.status === 'applied') {

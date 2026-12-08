@@ -61,6 +61,7 @@ export interface CreateAgentBody {
   /** custom: required；SDK adapter: 可选，默认 SDK 默认模型 */
   modelId?: string
   toolNames: string[]
+  isolatedProjectEdit?: boolean | null
   /** 选用的 Skill id；对所有 adapter 生效 */
   skillIds?: string[]
   supportsVision?: boolean

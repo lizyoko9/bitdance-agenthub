@@ -17,6 +17,10 @@ UID = 65532
 LIMIT = 100 * 1024 * 1024
 MAX_FRAME = (LIMIT + 2) // 3 * 4 + 8192
 OUTPUT_UNITS = 10000
+OUTPUT_DIR = Path('/tmp/agenthub-output')
+MAX_STREAM_BYTES = 4 << 20
+MAX_OUTPUT_BYTES = 8 << 20
+MAX_OUTPUT_RECORDS = 16
 SHELL_ENV = {'HOME': '/tmp', 'TMPDIR': '/tmp', 'PATH': '/usr/local/bin:/usr/bin:/bin',
              'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
 
@@ -183,7 +187,38 @@ def fs_tool(name, args):
             'parent': '' if parent == '.' else parent, 'entries': entries}
 
 
-def bash_tool(args):
+class BashOutputStore:
+    def __init__(self):
+        # Create before starting any task process; only the controller can modify this directory.
+        OUTPUT_DIR.mkdir(mode=0o755)
+        self.count = 0
+        self.size = 0
+
+    def save(self, raw_streams, observed, ended):
+        size = sum(map(len, raw_streams.values()))
+        if self.count >= MAX_OUTPUT_RECORDS or self.size + size > MAX_OUTPUT_BYTES:
+            return {'status': 'unavailable', 'reason': 'worker_output_quota'}
+        paths = []
+        streams = {}
+        try:
+            for name, data in raw_streams.items():
+                path = OUTPUT_DIR / f'{self.count + 1}.{name}'
+                with path.open('xb') as file:
+                    paths.append(path)
+                    file.write(data)
+                streams[name] = {'path': str(path), 'retainedBytes': len(data), 'observedBytes': observed[name],
+                                 'complete': ended[name] and len(data) == observed[name]}
+        except OSError:
+            for path in paths:
+                path.unlink(missing_ok=True)
+            return {'status': 'unavailable', 'reason': 'worker_storage_unavailable'}
+        self.size += size
+        self.count += 1
+        status = 'available' if all(stream['complete'] for stream in streams.values()) else 'partial'
+        return {'status': status, **streams}
+
+
+def bash_tool(args, output_store):
     command = args['command']
     timeout_ms = args.get('timeoutMs', 30000)
     if (not isinstance(command, str) or not command or len(command.encode('utf-8')) > 256 * 1024
@@ -192,6 +227,9 @@ def bash_tool(args):
     timeout_ms = max(1000, min(timeout_ms, 15 * 60 * 1000))
     cwd = project_path(args.get('cwd', ''), allow_root=True)
     streams = dict(stdout=[], stderr=[])
+    raw_streams = {pipe: bytearray() for pipe in streams}
+    observed = dict(stdout=0, stderr=0)
+    ended = dict(stdout=False, stderr=False)
     decoders = {pipe: codecs.getincrementaldecoder('utf-8')(errors='replace') for pipe in streams}
     truncated = dict(stdout=False, stderr=False)
     merged = []
@@ -199,6 +237,8 @@ def bash_tool(args):
 
     def capture(pipe, raw, final=False):
         nonlocal units
+        observed[pipe] += len(raw)
+        raw_streams[pipe].extend(raw[:MAX_STREAM_BYTES - len(raw_streams[pipe])])
         text = decoders[pipe].decode(raw, final)
         encoded = text.encode('utf-16-le')
         remaining = max(0, OUTPUT_UNITS - units) * 2
@@ -242,6 +282,7 @@ def bash_tool(args):
                     if data:
                         capture(key.data, data)
                     else:
+                        ended[key.data] = True
                         capture(key.data, b'', final=True)
                         selector.unregister(key.fileobj)
             code = child.wait(timeout=3)
@@ -257,6 +298,7 @@ def bash_tool(args):
               'truncated': was_truncated, 'output': ''.join(merged)}
     if was_truncated:
         result['output'] += '\n\n[TRUNCATED at 10000 chars]'
+        result['outputFiles'] = output_store.save(raw_streams, observed, ended)
     if timed_out:
         result['output'] += f'\n\n[KILLED after {timeout_ms / 1000:g}s timeout]'
     elif termination:
@@ -288,7 +330,8 @@ def snapshot(directory=ROOT):
 def run():
     verify_environment()
     os.umask(0o022)
-    emit({'kind': 'ready', 'version': 1})
+    output_store = BashOutputStore()
+    emit({'kind': 'ready', 'version': 2})
     staged_bytes = 0
     staged_paths = set()
     state = 'staging'
@@ -316,7 +359,7 @@ def run():
                 args = request['args']
                 if not isinstance(args, dict):
                     raise ValueError('Tool arguments must be an object')
-                value = bash_tool(args) if name == 'bash' else fs_tool(name, args)
+                value = bash_tool(args, output_store) if name == 'bash' else fs_tool(name, args)
                 emit({'kind': 'result', 'value': value})
             elif state == 'active' and name == 'seal':
                 quiesce()

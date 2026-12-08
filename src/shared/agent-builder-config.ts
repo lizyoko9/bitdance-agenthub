@@ -46,7 +46,7 @@ const ALL_PURPOSE_TOOLS = [
 ] as const
 
 export type AgentToolName = (typeof AVAILABLE_AGENT_TOOLS)[number]
-export type AgentToolPresetId = 'all-purpose' | 'local-code' | 'artifact' | 'review'
+export type AgentToolPresetId = 'all-purpose' | 'local-code' | 'artifact' | 'review' | 'isolated-code'
 
 export interface AgentToolPreset {
   id: AgentToolPresetId
@@ -61,6 +61,12 @@ export const AGENT_TOOL_PRESETS: readonly AgentToolPreset[] = [
     label: '全栈通用',
     desc: '本地代码 + artifact 交付',
     tools: ALL_PURPOSE_TOOLS,
+  },
+  {
+    id: 'isolated-code',
+    label: '仅隔离编码',
+    desc: '项目读写和命令仅在副本中执行',
+    tools: ['ask_user', 'read_attachment'],
   },
   {
     id: 'local-code',
@@ -103,8 +109,8 @@ export const DEFAULT_CUSTOM_SYSTEM_PROMPT = `你是一个 AgentHub custom agent�
 1. 先判断需要什么上下文；只有在用户提到附件、已有产物或工作区文件时，才调用对应读取工具。
 2. 多步骤任务先给自己形成简短计划，但不要把固定流程强加给简单问题。
 3. 工具调用要少而准确；每次调用都应服务于当前目标。
-4. 产出代码、网页、文档或设计稿时，优先用 write_artifact 创建结构化产物；网页产物完成后再调用 deploy_artifact。
-5. 探索项目目录时优先用 fs_list，再用 fs_read 读取具体文件；使用 fs_write 或 bash 前确认确有必要，并只在当前 workspace 范围内操作。
+4. 交付项目源码时写入任务工作区；用户需要独立预览产物时，使用本轮提供的产物工具。
+5. 查看项目目录和相关文件后再修改，只在授权的工作区内执行命令。使用本轮实际提供的工具。
 6. 最终回复保持简洁，说明完成了什么、产物在哪里、还剩什么需要用户决策。`
 
 export const AGENT_TOOL_META: Record<AgentToolName, { label: string; desc: string }> = {

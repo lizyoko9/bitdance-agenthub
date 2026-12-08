@@ -43,7 +43,7 @@ function fixture(id: string) {
   const triggerId = `msg-${id}`
   const createdAt = 10
   db.insert(schema.agents).values({ id: agentId, name: id, avatar: '', description: '', capabilities: [],
-    systemPrompt: '', adapterName: 'custom', toolNames: ['fs_write'], createdAt }).run()
+    systemPrompt: '', adapterName: 'custom', toolNames: ['fs_write', 'bash'], createdAt }).run()
   db.insert(schema.conversations).values({ id, title: id, mode: 'single', agentIds: [agentId], createdAt, updatedAt: createdAt }).run()
   db.insert(schema.workspaces).values({ id: `workspace-${id}`, conversationId: id, mode: 'local',
     rootPath: dataDir, boundPath: dataDir, createdAt }).run()
@@ -126,6 +126,42 @@ describe('isolated changeset review route', () => {
     const retry = await route.POST(decision(url, review.runId), ctx)
     expect(await retry.json()).toEqual({ review: { ...review, status: 'applied' } })
     expect(changesets.publish).toHaveBeenLastCalledWith(review.conversationId, review.runId)
+  })
+
+  it('refuses applying a pending diff after the agent loses write access but still accepts rejection', async () => {
+    const { ctx, url, review } = fixture('revoked-grant')
+    changesets.get.mockResolvedValue(review)
+    const revoke = () => client.db.update(client.schema.agents).set({ toolNames: ['fs_read', 'bash'] })
+      .where(eq(client.schema.agents.id, 'agent-revoked-grant')).run()
+    changesets.decide.mockImplementationOnce(({ authorize }: { authorize: () => boolean }) => {
+      expect(authorize()).toBe(true)
+      revoke()
+      expect(authorize()).toBe(false)
+      return review
+    })
+    expect((await route.POST(decision(url, review.runId), ctx)).status).toBe(409)
+    expect((await route.POST(decision(url, review.runId), ctx)).status).toBe(403)
+    changesets.decide.mockImplementationOnce(({ authorize }: { authorize: () => boolean }) => {
+      expect(authorize()).toBe(true)
+      return { ...review, status: 'rejected' }
+    })
+    expect((await route.POST(decision(url, review.runId, { body: { action: 'reject' } }), ctx)).status).toBe(200)
+  })
+
+  it('reads the isolated-only grant again at the apply boundary', async () => {
+    const { ctx, url, review } = fixture('isolated-only-grant')
+    const { db, schema } = client
+    const id = eq(schema.agents.id, 'agent-isolated-only-grant')
+    db.update(schema.agents).set({ toolNames: [], isolatedProjectEdit: true }).where(id).run()
+    changesets.get.mockResolvedValue(review)
+    changesets.decide.mockImplementationOnce(({ authorize }: { authorize: () => boolean }) => {
+      expect(authorize()).toBe(true)
+      db.update(schema.agents).set({ isolatedProjectEdit: false }).where(id).run()
+      expect(authorize()).toBe(false)
+      return review
+    })
+    expect((await route.POST(decision(url, review.runId), ctx)).status).toBe(409)
+    expect((await route.POST(decision(url, review.runId), ctx)).status).toBe(403)
   })
 
   it('recovers publication status on read after reload without publishing anything', async () => {

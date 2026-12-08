@@ -30,6 +30,7 @@ export interface CreateAgentArgs {
   modelId?: string
   /** SDK adapter 忽略此字段（SDK 内置工具集，不走 toolRegistry）*/
   toolNames: string[]
+  isolatedProjectEdit?: boolean | null
   /** 选用的 Skill（方法论模块）id；对所有 adapter 生效（注入 system prompt）。默认空数组。 */
   skillIds?: string[]
   supportsVision?: boolean
@@ -42,6 +43,9 @@ export async function createCustomAgent(args: CreateAgentArgs) {
   const id = newAgentId()
   const createdAt = Date.now()
   const adapterName: AdapterName = args.adapterName ?? 'custom'
+  if (args.isolatedProjectEdit === true && adapterName !== 'custom') {
+    throw new Error('隔离项目编辑仅支持普通 Custom Agent')
+  }
 
   if (adapterName === 'custom') {
     if (!args.modelProvider || !args.modelId) {
@@ -67,6 +71,7 @@ export async function createCustomAgent(args: CreateAgentArgs) {
     apiBaseUrl: args.apiBaseUrl?.trim() || null,
     // SDK adapter 走各自内置工具集，不消费普通 toolNames；但保留 opt-in 额外能力（install_skill）。
     toolNames: adapterName === 'custom' ? args.toolNames : filterSdkOptInTools(args.toolNames),
+    isolatedProjectEdit: adapterName === 'custom' ? args.isolatedProjectEdit ?? null : null,
     // Skill 是方法论，对所有 adapter 生效；解析期对缺失 id 容错（见 skill-service）。
     skillIds: args.skillIds ?? [],
     isBuiltin: false,
@@ -106,6 +111,7 @@ export interface UpdateAgentPatch {
   modelProvider?: ModelProvider
   modelId?: string | null
   toolNames?: string[]
+  isolatedProjectEdit?: boolean | null
   /** 选用的 Skill id；对所有 adapter 生效。传数组覆盖，undefined 不动。 */
   skillIds?: string[]
   supportsVision?: boolean
@@ -124,6 +130,9 @@ export async function updateCustomAgent(agentId: string, patch: UpdateAgentPatch
 
   const updates: Record<string, unknown> = {}
   const nextAdapterName: AdapterName = patch.adapterName ?? agent.adapterName
+  if (patch.isolatedProjectEdit === true && (nextAdapterName !== 'custom' || agent.isOrchestrator)) {
+    throw new Error('隔离项目编辑仅支持普通 Custom Agent')
+  }
   const nextModelProvider = patch.modelProvider ?? agent.modelProvider
   const nextModelId = patch.modelId ?? agent.modelId
   const nextApiBaseUrl =
@@ -147,6 +156,11 @@ export async function updateCustomAgent(agentId: string, patch: UpdateAgentPatch
   if (patch.adapterName !== undefined) updates.adapterName = patch.adapterName
   if (patch.modelId !== undefined) updates.modelId = patch.modelId?.trim() || null
   if (patch.supportsVision !== undefined) updates.supportsVision = patch.supportsVision
+  if (nextAdapterName !== 'custom' || agent.isOrchestrator) {
+    updates.isolatedProjectEdit = null
+  } else if (patch.isolatedProjectEdit !== undefined) {
+    updates.isolatedProjectEdit = patch.isolatedProjectEdit
+  }
   if (patch.skillIds !== undefined) updates.skillIds = patch.skillIds
   if (patch.apiKey !== undefined) updates.apiKey = patch.apiKey?.trim() || null
   if (patch.apiBaseUrl !== undefined) updates.apiBaseUrl = patch.apiBaseUrl?.trim() || null
@@ -172,7 +186,10 @@ export async function updateCustomAgent(agentId: string, patch: UpdateAgentPatch
 
   if (Object.keys(updates).length === 0) return agent
 
-  await db.update(schema.agents).set(updates).where(eq(schema.agents.id, agentId))
+  // A concurrent adapter switch invalidates the permissions checked for this patch.
+  const saved = db.update(schema.agents).set(updates)
+    .where(and(eq(schema.agents.id, agentId), eq(schema.agents.adapterName, agent.adapterName))).run()
+  if (!saved.changes) throw new Error('Agent 配置已变化，请刷新后重试')
 
   const updated = await db.query.agents.findFirst({ where: eq(schema.agents.id, agentId) })
   if (!updated) throw new Error('Update succeeded but row missing afterwards')

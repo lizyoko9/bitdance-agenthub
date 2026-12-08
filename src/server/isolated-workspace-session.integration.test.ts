@@ -5,6 +5,7 @@ import path from 'node:path'
 import { eq } from 'drizzle-orm'
 import { NextRequest } from 'next/server'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_CUSTOM_SYSTEM_PROMPT } from '@/shared/agent-builder-config'
 
 import type { StreamEvent } from '@/shared/types'
 import type { IsolatedChangesetView } from '@/shared/isolated-workspace'
@@ -78,14 +79,14 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
     }
   })
 
-  async function createProject() {
+  async function createProject(toolNames = ['bash', 'fs_read', 'fs_list', 'fs_write'], isolatedProjectEdit?: boolean | null) {
     const source = mkdtempSync(path.join(scratch, 'project-'))
     writeFileSync(path.join(source, 'shared.txt'), 'original content\n')
     writeFileSync(path.join(source, '.env.local'), 'synthetic-private-marker\n')
     const agent = await agents.createCustomAgent({
       name: 'Isolated workspace fixture', avatar: '🔬', description: 'Scripted provider',
-      capabilities: [], systemPrompt: 'Finish the supplied task.', modelProvider: 'openai',
-      modelId: 'isolated-fixture', toolNames: ['bash', 'fs_read', 'fs_list', 'fs_write'],
+      capabilities: [], systemPrompt: DEFAULT_CUSTOM_SYSTEM_PROMPT, modelProvider: 'openai',
+      modelId: 'isolated-fixture', toolNames, isolatedProjectEdit,
       skillIds: [], apiKey: 'test-key-not-a-credential',
     })
     const conversation = await conversations.createConversation({ mode: 'single', agentIds: [agent.id], boundPath: source })
@@ -101,12 +102,62 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
     })
   }
 
-  it('shares staged writes, denies a stray tool and publishes only the approved diff', async () => {
+  it.each([
+    { names: ['fs_list', 'fs_read', 'bash'], grant: null },
+    { names: ['fs_read', 'fs_write'], grant: undefined },
+    { names: ['fs_read'], grant: undefined },
+    { names: ['bash', 'fs_read', 'fs_list', 'fs_write'], grant: false },
+  ])('denies an isolated coding task for grants $names with override $grant', async ({ names, grant }) => {
+    const { conversation, ctx } = await createProject(names, grant)
+    const url = `http://localhost/api/conversations/${conversation.id}/messages`
+    const blocked = await requests.POST(post(url, { content: 'Edit shared.txt', isolatedWorkspace: true,
+      isolatedToolProfile: 'file-tools-control' }), ctx)
+    expect(blocked.status).toBe(400)
+    expect((await blocked.json()).error).toMatch(/权限|授权/)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(client.db.select().from(client.schema.messages)
+      .where(eq(client.schema.messages.conversationId, conversation.id)).all()).toEqual([])
+  })
+
+  it('makes the review unavailable if the task deadline expires during changeset persistence', async () => {
     const { source, conversation, ctx } = await createProject()
+    const deadline = new AbortController()
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const clock = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 10 * 60_000 ? deadline.signal : timeout(ms))
+    const changesets = await import('./isolated-changeset')
+    const persist = changesets.recordIsolatedChangeset
+    const recording = vi.spyOn(changesets, 'recordIsolatedChangeset').mockImplementationOnce(async args => {
+      const review = await persist(args)
+      deadline.abort(new Error('Isolated task deadline expired during changeset persistence'))
+      return review
+    })
+    try {
+      fetchMock.mockResolvedValueOnce(response(0, { name: 'bash', args: { command: 'printf candidate > shared.txt' } }))
+        .mockResolvedValueOnce(response(1))
+      const base = `http://localhost/api/conversations/${conversation.id}`
+      const admitted = await requests.POST(post(base + '/messages', { content: 'Edit shared.txt.', isolatedWorkspace: true }), ctx)
+      expect(admitted.status).toBe(202)
+      const { runIds: [runId] } = await admitted.json()
+      await vi.waitFor(() => {
+        const row = client.db.select().from(client.schema.agentRuns).where(eq(client.schema.agentRuns.id, runId)).get()
+        expect(row?.status).toBe('failed')
+      }, { timeout: 20_000, interval: 100 })
+      expect(recording).toHaveBeenCalledOnce()
+      const review = await reviews.GET(new NextRequest(base + '/isolated-workspace?reviewId=' + runId), ctx)
+      expect(review.status).toBe(404)
+      expect(readFileSync(path.join(source, 'shared.txt'), 'utf8')).toBe('original content\n')
+    } finally {
+      recording.mockRestore()
+      clock.mockRestore()
+    }
+  }, 30_000)
+
+  it('uses an isolated-only grant to edit via Bash and keeps ordinary workspace tools disabled', async () => {
+    const { source, conversation, ctx } = await createProject([], true)
     const calls = [
       { name: 'bash', args: { command: "test ! -e .env.local && printf 'from bash\\n' > shared.txt" } },
-      { name: 'fs_read', args: { path: 'shared.txt' } },
-      { name: 'fs_write', args: { path: 'added.txt', content: 'from fs_write\n' } },
+      { name: 'bash', args: { command: 'cat shared.txt' } },
+      { name: 'bash', args: { command: "printf 'addition\\n' > added.txt" } },
       { name: 'bash', args: { command: 'cat added.txt' } },
       { name: 'deploy_workspace', args: { path: '.' } },
     ]
@@ -130,11 +181,13 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
       const ending = await ended
       expect(ending.status, ending.error).toBe('complete')
       expect(ending.runId).toBe(runIds[0])
+      const isolatedBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { tools: { function: { name: string } }[] }
+      expect(isolatedBody.tools.map(tool => tool.function.name)).toEqual(['bash'])
       expect(events.some((event) => event.type === 'tool.call' && event.toolName === 'deploy_workspace')).toBe(false)
       const results = events.filter((event) => event.type === 'tool.result')
       expect(results).toHaveLength(calls.length)
-      expect(results[1].result).toMatchObject({ content: 'from bash\n' })
-      expect(results[3].result).toMatchObject({ stdout: 'from fs_write\n', exitCode: 0 })
+      expect(results[1].result).toMatchObject({ stdout: 'from bash\n', exitCode: 0 })
+      expect(results[3].result).toMatchObject({ stdout: 'addition\n', exitCode: 0 })
       expect(results[4].result).toMatchObject({ kind: 'policy_denied' })
       expect(readFileSync(path.join(source, 'shared.txt'), 'utf8')).toBe('original content\n')
       expect(() => readFileSync(path.join(source, 'added.txt'))).toThrow()
@@ -157,11 +210,26 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
       const applied = await reviews.POST(post(reviewUrl, approval), ctx)
       expect(applied.status, await applied.clone().text()).toBe(200)
       expect(readFileSync(path.join(source, 'shared.txt'), 'utf8')).toBe('from bash\n')
-      expect(readFileSync(path.join(source, 'added.txt'), 'utf8')).toBe('from fs_write\n')
+      expect(readFileSync(path.join(source, 'added.txt'), 'utf8')).toBe('addition\n')
       expect(readFileSync(path.join(source, '.env.local'), 'utf8')).toBe('synthetic-private-marker\n')
       expect(storedArtifacts()).toHaveLength(1)
       expect((await reviews.POST(post(reviewUrl, approval), ctx)).status).toBe(200)
       expect(storedArtifacts()).toHaveLength(1)
+
+      events.length = 0
+      fetchMock.mockClear()
+      fetchMock.mockResolvedValueOnce(response(0, { name: 'bash', args: {} })).mockResolvedValueOnce(response(1))
+      const ordinaryEnded = new Promise<Extract<StreamEvent, { type: 'run.end' }>>(resolve => { resolveEnded = resolve })
+      const ordinary = await requests.POST(post(messageUrl, { content: '请简述工作区权限。' }), ctx)
+      expect(ordinary.status).toBe(202)
+      const ordinaryRun = await ordinaryEnded
+      expect(ordinaryRun.status, ordinaryRun.error).toBe('complete')
+      const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { tools?: { function: { name: string } }[] }
+      expect(body.tools?.map(tool => tool.function.name) ?? []).not.toContain('bash')
+      expect(events.filter(event => event.type === 'tool.call')).toEqual([])
+      expect(events.filter(event => event.type === 'tool.result')).toMatchObject([
+        { isError: true, result: { kind: 'policy_denied', toolName: 'bash' } },
+      ])
     } finally {
       unsubscribe()
     }
@@ -189,12 +257,12 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
     let runId: string
     let elapsedMs: number
     try {
-      if (profile === 'bash-only') {
-        const submitted = await conversations.sendMessage({ conversationId: conversation.id, ...message }, { isolatedToolProfile: profile })
+      if (profile === 'full') {
+        const submitted = await conversations.sendMessage({ conversationId: conversation.id, ...message }, { isolatedToolProfile: 'file-tools-control' })
         expect(submitted.runIds).toHaveLength(1)
         runId = submitted.runIds[0]
       } else {
-        const submitted = await requests.POST(post(`${baseUrl}/messages`, { ...message, isolatedToolProfile: 'bash-only' }), ctx)
+        const submitted = await requests.POST(post(`${baseUrl}/messages`, { ...message, isolatedToolProfile: 'file-tools-control' }), ctx)
         expect(submitted.status, await submitted.clone().text()).toBe(202)
         const { runIds } = await submitted.json() as { runIds: string[] }
         expect(runIds).toHaveLength(1)
@@ -215,8 +283,17 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
     })
     expect(requestBodies).toHaveLength(calls.length + 1)
     const advertised = requestBodies.map((body) => {
-      const request = JSON.parse(body) as { model: string; tools: { function: { name: string } }[] }
+      const request = JSON.parse(body) as {
+        model: string; tools: { function: { name: string; description: string } }[]; messages: { role: string; content: string }[]
+      }
       expect(request.model).toBe('isolated-fixture')
+      if (profile === 'bash-only') {
+        const guidance = request.messages.find(message => message.role === 'system')?.content
+        expect(guidance).toContain('outputFiles.stdout.path')
+        expect(guidance).not.toMatch(/fs_read|fs_write|fs_list|read_bash_output/)
+        expect(request.tools[0].function.description).toContain('/bin/sh')
+        expect(request.tools[0].function.description).not.toMatch(/PowerShell|read_bash_output/)
+      }
       return request.tools.map(({ function: { name } }) => name).sort()
     })
     expect(advertised).toEqual(requestBodies.map(() => expectedTools))
@@ -324,4 +401,63 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
     expect(run.artifacts()).toEqual([])
     comparisonMetrics.denialAndRejection = { ...run.metrics, reviewOutcome: 'rejected', sourceUnchanged: true }
   }, 30_000)
+
+  it.each([
+    { unrelatedEdit: false, expectedStatus: 'pass', expectedText: '{"rows":[]}' },
+    { unrelatedEdit: true, expectedStatus: 'fail', expectedText: '{}' },
+  ])('keeps only a scoped, verified Bash correction (unrelated edit: $unrelatedEdit)', async ({
+    unrelatedEdit, expectedStatus, expectedText,
+  }) => {
+    const { source, conversation, ctx } = await createProject()
+    const url = `http://localhost/api/conversations/${conversation.id}`
+    const repair = `printf '%s' '{"rows":[]}' > report.json`
+    fetchMock
+      .mockResolvedValueOnce(response(0, { name: 'bash', args: { command: "printf '{}' > report.json" } }))
+      .mockResolvedValueOnce(response(1))
+      .mockResolvedValueOnce(response(2, {
+        name: 'bash', args: { command: unrelatedEdit ? repair + ' && printf extra > extra.txt' : repair },
+      }))
+      .mockRejectedValue(new Error('One correction request exhausted the scripted provider'))
+
+    const events: StreamEvent[] = []
+    let onEnd!: (event: Extract<StreamEvent, { type: 'run.end' }>) => void
+    const ended = new Promise<Extract<StreamEvent, { type: 'run.end' }>>(resolve => { onEnd = resolve })
+    const unsubscribe = eventBus.subscribe(({ event }) => {
+      if (event.conversationId !== conversation.id) return
+      events.push(event)
+      if (event.type === 'run.end') onEnd(event)
+    })
+    try {
+      const admitted = await requests.POST(post(`${url}/messages`, {
+        content: '请生成 report.json，rows 必须是数组。', isolatedWorkspace: true,
+      }), ctx)
+      expect(admitted.status, await admitted.clone().text()).toBe(202)
+      const run = await ended
+      expect(run.status, run.error).toBe('complete')
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      const lastBody = JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body)) as {
+        tools: { function: { name: string } }[]; messages: { role: string; content: string | null }[]
+      }
+      expect(lastBody.tools.map(tool => tool.function.name)).toEqual(['bash'])
+      expect(lastBody.messages.at(-1)?.content).toContain('report.json')
+      expect(candidateChecks(events)).toMatchObject([{ path: 'report.json', status: expectedStatus }])
+
+      const reviewUrl = `${url}/isolated-workspace`
+      const retained = await reviews.GET(new NextRequest(`${reviewUrl}?reviewId=${run.runId}&path=report.json`), ctx)
+      expect(retained.status).toBe(200)
+      const { review } = await retained.json() as { review: IsolatedChangesetView }
+      expect(review.status).toBe('pending')
+      expect(review.changes).toHaveLength(1)
+      expect(review.changes[0]).toMatchObject({ path: 'report.json', newText: expectedText })
+      expect(readdirSync(source).sort()).toEqual(['.env.local', 'shared.txt'])
+      const decision = await reviews.POST(post(reviewUrl, {
+        reviewId: run.runId, digest: review.digest, action: unrelatedEdit ? 'reject' : 'apply',
+      }), ctx)
+      expect(decision.status).toBe(200)
+      if (unrelatedEdit) expect(readdirSync(source).sort()).toEqual(['.env.local', 'shared.txt'])
+      else expect(readFileSync(path.join(source, 'report.json'), 'utf8')).toBe(expectedText)
+    } finally {
+      unsubscribe()
+    }
+  }, 45_000)
 })

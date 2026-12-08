@@ -27,8 +27,10 @@ function writeCommand(content: string) {
 }
 
 vi.mock('@/server/isolated-worker', async (importOriginal) => {
-  if (process.env.AGENTHUB_DELIVERY_BENCH_WORKER_IMAGE) return importOriginal()
+  const worker = await importOriginal<typeof import('@/server/isolated-worker')>()
+  if (process.env.AGENTHUB_DELIVERY_BENCH_WORKER_IMAGE) return worker
   return {
+    ...worker,
     verifyIsolatedWorkerAvailable: async () => {},
     startIsolatedWorker: async (initialFiles: IsolatedFile[]) => {
       const files = new Map(initialFiles.map((file) => [file.path, file]))
@@ -55,6 +57,7 @@ type BenchCase = {
   initial: string
   firstWrite?: string
   repairWrite?: string
+  declinesCorrection?: true
   expected: Verdict
   approve?: boolean
 }
@@ -75,7 +78,7 @@ const cases: BenchCase[] = [
   { id: 'isolated-candidate-valid', route: 'isolated', prompt: create, initial: stale,
     firstWrite: current, expected: 'pass', approve: true },
   { id: 'isolated-candidate-invalid', route: 'isolated', prompt: create, initial: current,
-    firstWrite: unsafeShape, expected: 'fail', approve: false },
+    firstWrite: unsafeShape, declinesCorrection: true, expected: 'fail', approve: false },
 ]
 
 let scratch: string
@@ -159,6 +162,10 @@ function programActor(fixture: BenchCase) {
     if (index > maxTurns) throw new Error('Unexpected number of scripted actor requests')
     if (index === 1 && fixture.firstWrite !== undefined) return scriptedResponse(index, write(fixture.firstWrite))
     const originalTurnRequests = fixture.firstWrite === undefined ? 1 : 2
+    if (index > originalTurnRequests && fixture.declinesCorrection) {
+      expect(body).toContain('隔离交付检查发现')
+      return scriptedResponse(index, 'The draft still needs correction.')
+    }
     if (index > originalTurnRequests && fixture.repairWrite !== undefined && requests % 2 === 1) {
       expect(body).toContain('交付检查发现')
       repairs += 1
@@ -249,7 +256,7 @@ it.each(cases)('$id', async (fixture) => {
   const normalRequests = fixture.firstWrite === undefined ? 1 : 2
   const repairTriggered = !baseline && fixture.repairWrite !== undefined
   expect(used).toEqual({
-    actorRequests: normalRequests + Number(repairTriggered),
+    actorRequests: normalRequests + Number(repairTriggered || (!baseline && fixture.declinesCorrection === true)),
     repairWritesProposed: Number(repairTriggered),
   })
   expect(toolCalls).toBe(Number(fixture.firstWrite !== undefined) + Number(repairTriggered))

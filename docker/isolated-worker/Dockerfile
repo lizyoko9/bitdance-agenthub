@@ -1,6 +1,6 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-LABEL io.agenthub.isolated-worker="1"
+LABEL io.agenthub.isolated-worker="2"
 USER 0:0
 WORKDIR /
 COPY worker.py /opt/agenthub-isolated-worker.py

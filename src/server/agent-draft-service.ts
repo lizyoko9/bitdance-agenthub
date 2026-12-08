@@ -117,6 +117,7 @@ function inferAgentName(text: string, presetId: AgentToolPresetId): string {
   if (/网页|页面|原型|website|prototype|landing/.test(text.toLowerCase())) return '网页原型助手'
 
   switch (presetId) {
+    case 'isolated-code':
     case 'local-code':
       return '代码工程师'
     case 'artifact':

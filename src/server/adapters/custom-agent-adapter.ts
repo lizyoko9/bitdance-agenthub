@@ -6,7 +6,7 @@ import type { ChatCompletionCreateParamsStreaming } from 'openai/resources/chat/
 import { newMessageId } from '@/server/ids'
 import { isIsolatedWorkspaceTool } from '@/server/isolated-workspace-types'
 import { toolRegistry } from '@/server/tools/registry'
-import type { ToolContext } from '@/server/tools/types'
+import type { ToolContext, ToolResult } from '@/server/tools/types'
 import type { DeployStatusRecord, ModelProvider, StreamEvent } from '@/shared/types'
 
 import { resolveCustomProviderClientConfig } from './custom-provider-client'
@@ -36,10 +36,11 @@ import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './ty
 
 type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam
 
-export type PrepareDeliveryCorrection = () => Promise<{
-  feedback: string
-  allowWrite: (args: unknown) => Promise<boolean>
-} | undefined>
+type DeliveryCorrection =
+  | { feedback: string; allowWrite: (args: unknown) => Promise<boolean> }
+  | { feedback: string; executeBash: (args: unknown, signal: AbortSignal) => Promise<ToolResult>; confirmBatch: () => void }
+
+export type PrepareDeliveryCorrection = () => Promise<DeliveryCorrection | undefined>
 
 interface AccumulatingToolCall {
   id: string
@@ -98,8 +99,13 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     const archiveBashOutput = this.bashOutputArchiveEnabled && !input.executeIsolatedTool && toolNames.includes('bash')
     if (archiveBashOutput) toolNames.push('read_bash_output')
     const toolDefs = toolRegistry.resolve(toolNames)
-    const isolatedTools = input.executeIsolatedTool ? new Set(toolDefs.map((tool) => tool.name)) : null
+    const allowedTools = new Set(toolDefs.map(tool => tool.name))
+    const isolatedTools = input.executeIsolatedTool ? allowedTools : null
     const apiTools = toolDefs.map((tool) => {
+      if (isolatedTools && tool.name === 'bash') return toApiTool({
+        ...tool,
+        description: 'Execute a command with /bin/sh in the isolated Linux project copy. cwd must stay inside /workspace. stdout and stderr share a 10,000-character preview. Inspect status, exitCode, failure and truncation flags. A truncated result may include outputFiles with paths for bounded reads through bash.',
+      })
       if (!isolatedTools || tool.name !== 'fs_read') return toApiTool(tool)
       return toApiTool({
         name: tool.name,
@@ -375,15 +381,16 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         }
         yield baseEvent(input, { type: 'message.end', messageId })
         if (correction) break
+        const correctionTool = isolatedTools ? 'bash' : 'fs_write'
         if (modelStopped && turn < this.maxTurns && !signal.aborted && textOnlyLimit === undefined
-          && !isolatedTools && toolNames.includes('fs_write') && prepareDeliveryCorrection) {
+          && toolNames.includes(correctionTool) && prepareDeliveryCorrection) {
           correction = await prepareDeliveryCorrection()
           if (correction) {
             messages.push({ role: 'user', content: correction.feedback })
             const lastExchange = exchanges.at(-1)
             if (lastExchange) lastExchange.messageCount += 2
             else if (budget || recordProjection) exchanges.push({ messageId, messageCount: 2, hadError: false })
-            parameters.tools = apiTools.filter((tool) => tool.type === 'function' && tool.function.name === 'fs_write')
+            parameters.tools = apiTools.filter((tool) => tool.type === 'function' && tool.function.name === correctionTool)
             continue
           }
         }
@@ -403,12 +410,15 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       // 执行工具
       let exchangeHadError = false
       const archiveResults: CustomContextArchiveResult[] = []
+      const denyTool = (tc: AccumulatingToolCall, error: string) => {
+        const denial = { kind: 'policy_denied', error, toolName: tc.name }
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denial) })
+        exchangeHadError = true
+        return baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
+      }
       for (const tc of toolCalls) {
         if (isolatedTools && (!isolatedTools.has(tc.name) || !isIsolatedWorkspaceTool(tc.name))) {
-          const denial = { kind: 'policy_denied', error: 'Tool is not authorized for this isolated task', toolName: tc.name }
-          yield baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
-          messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denial) })
-          exchangeHadError = true
+          yield denyTool(tc, 'Tool is not authorized for this isolated task')
           continue
         }
         let args: unknown
@@ -417,12 +427,14 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         } catch {
           args = {}
         }
-        if (correction && (tc.name !== 'fs_write' || !await correction.allowWrite(args))) continue
-        if (isolatedTools && tc.name === 'fs_read' && args && typeof args === 'object' && 'page' in args) {
-          const denial = { kind: 'policy_denied', error: 'Paged reads are unavailable in isolated tasks', toolName: tc.name }
-          yield baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
-          messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denial) })
+        if (correction && ('allowWrite' in correction
+          ? isolatedTools || tc.name !== 'fs_write' || !await correction.allowWrite(args)
+          : !isolatedTools || tc.name !== 'bash')) {
           exchangeHadError = true
+          continue
+        }
+        if (isolatedTools && tc.name === 'fs_read' && args && typeof args === 'object' && 'page' in args) {
+          yield denyTool(tc, 'Paged reads are unavailable in isolated tasks')
           continue
         }
 
@@ -441,7 +453,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
             args,
           }, signal)
         } catch (error) {
-          if (correction) break
+          if (correction) {
+            exchangeHadError = true
+            break
+          }
           if (msgUsage.inputTokens > 0 || msgUsage.outputTokens > 0) {
             yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })
           }
@@ -450,6 +465,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           throw error
         }
 
+        if (!allowedTools.has(tc.name)) {
+          yield denyTool(tc, 'Tool is not authorized for this run')
+          continue
+        }
         yield baseEvent(input, {
           type: 'tool.call',
           messageId,
@@ -458,7 +477,9 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           args,
         })
 
-        const result = input.executeIsolatedTool && isIsolatedWorkspaceTool(tc.name)
+        const result = correction && 'executeBash' in correction
+          ? await correction.executeBash(args, signal)
+          : input.executeIsolatedTool && isIsolatedWorkspaceTool(tc.name)
           ? await input.executeIsolatedTool(tc.name, args, signal)
           : await toolRegistry.execute(tc.name, args, ctx)
         const value = result.ok ? result.value : { error: result.error }
@@ -535,7 +556,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         yield baseEvent(input, { type: 'message.usage', messageId, usage: msgUsage })
       }
       yield baseEvent(input, { type: 'message.end', messageId })
-      if (correction) break
+      if (correction) {
+        if ('confirmBatch' in correction && !exchangeHadError && !signal.aborted) correction.confirmBatch()
+        break
+      }
       // 继续下一轮
     }
     yield baseEvent(input, {

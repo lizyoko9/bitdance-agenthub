@@ -16,6 +16,63 @@ it('refuses an unpinned image before contacting Docker', async () => {
 })
 
 describe.skipIf(!withDocker)('local Docker isolated worker', () => {
+  it('pages raw stdout and stderr from a single execution and reports retention limits', async () => {
+    const worker = await startIsolatedWorker([], signal())
+    const bash = (command: string) => worker.execute('bash', { command }, signal())
+    try {
+      const command = `printf x >> count; python3 -c 'import sys; sys.stdout.write("x"*32000+"🔎END"); sys.stderr.write("ERR"*5000)'; exit 23`
+      const first = await bash(command)
+      expect(first).toMatchObject({ ok: true, isError: true, value: {
+        exitCode: 23, truncated: true, outputFiles: {
+          status: 'available',
+          stdout: { path: '/tmp/agenthub-output/1.stdout', retainedBytes: 32007, observedBytes: 32007, complete: true },
+          stderr: { path: '/tmp/agenthub-output/1.stderr', retainedBytes: 15000, observedBytes: 15000, complete: true },
+        },
+      } })
+      const page = await bash('tail -c 7 /tmp/agenthub-output/1.stdout; tail -c 3 /tmp/agenthub-output/1.stderr >&2; test ! -w /tmp/agenthub-output/1.stdout')
+      expect(page).toMatchObject({ ok: true, value: { exitCode: 0, stdout: '🔎END', stderr: 'ERR', truncated: false } })
+      expect(page).not.toHaveProperty('value.outputFiles')
+
+      const limit = 4 << 20
+      const large = await bash(`python3 -c 'import sys; sys.stdout.buffer.write(b"x"*${limit + 1})'`)
+      expect(large).toMatchObject({ ok: true, value: { exitCode: 0, outputFiles: {
+        status: 'partial', stdout: { retainedBytes: limit, observedBytes: limit + 1, complete: false },
+        stderr: { retainedBytes: 0, observedBytes: 0, complete: true },
+      } } })
+      await expect(bash(`python3 -c 'import sys; sys.stdout.buffer.write(b"x"*${limit})'`))
+        .resolves.toMatchObject({ ok: true, value: { exitCode: 0, outputFiles: { status: 'unavailable', reason: 'worker_output_quota' } } })
+      await expect(bash('tail -c 7 /tmp/agenthub-output/1.stdout'))
+        .resolves.toMatchObject({ ok: true, value: { stdout: '🔎END' } })
+      expect(await worker.seal(signal())).toEqual({ files: [{ path: 'count', bytes: Buffer.from('x'), mode: 0o644 }], unsupported: [] })
+    } finally {
+      await worker.close()
+    }
+  }, 30_000)
+
+  it('preserves tool results under scratch pressure and bounds the number of retained outputs', async () => {
+    const worker = await startIsolatedWorker([], signal())
+    const bash = (command: string) => worker.execute('bash', { command }, signal())
+    const preview = "python3 -c 'print(\"x\"*10001,end=\"\")'"
+    try {
+      await expect(bash('dd if=/dev/zero of=/tmp/scratch-fixture bs=1M count=16 2>/dev/null; ' + preview))
+        .resolves.toMatchObject({ ok: true, value: { exitCode: 0, truncated: true,
+          outputFiles: { status: 'unavailable', reason: 'worker_storage_unavailable' } } })
+      await expect(bash('rm /tmp/scratch-fixture')).resolves.toMatchObject({ ok: true, value: { exitCode: 0 } })
+      for (let call = 1; call <= 16; call++) {
+        await expect(bash(preview)).resolves.toMatchObject({ ok: true, value: {
+          outputFiles: { status: 'available', stdout: { path: `/tmp/agenthub-output/${call}.stdout` } },
+        } })
+      }
+      await expect(bash(preview)).resolves.toMatchObject({ ok: true, value: {
+        outputFiles: { status: 'unavailable', reason: 'worker_output_quota' },
+      } })
+      await expect(bash('wc -c < /tmp/agenthub-output/1.stdout')).resolves.toMatchObject({ ok: true, value: { stdout: '10001\n' } })
+      expect(await worker.seal(signal())).toEqual({ files: [], unsupported: [] })
+    } finally {
+      await worker.close()
+    }
+  }, 30_000)
+
   it('shares a bounded workspace, leaves the original untouched and seals honest output', async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'agenthub-worker-test-'))
     const marker = path.join(root, 'host-only.txt')

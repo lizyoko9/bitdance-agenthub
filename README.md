@@ -185,7 +185,7 @@ Claude Code can also work from an existing local Claude Code login without a sep
 
 ### Isolated Custom tasks
 
-With a [configured local Docker worker](docker/isolated-worker/README.md), open a single Custom Agent conversation bound to a local project and use **隔离执行**. Bash and the file tools share an offline task copy. Open **隔离任务变更审核** to review its final changes and apply them to the project. The first release applies regular UTF-8 additions and edits up to 1 MiB per file. Deletions, renames, and binary changes make the entire changeset ineligible for apply.
+With a [configured local Docker worker](docker/isolated-worker/README.md), choose **仅隔离编码** in a Custom agent's tool settings. In a single-agent conversation bound to a local project, use **隔离执行**. The agent uses Bash to read, edit and test an offline copy. It can page through retained command output inside the worker. Existing agents inherit isolated editing from their previous Bash and file-write permissions until you change **隔离项目编辑**. The Hub checks explicitly requested deliverables and can give the agent one attempt to fix a failed draft in a fresh copy. Open **隔离任务变更审核** to approve the final diff before the Hub writes to your project. The review supports regular UTF-8 additions and edits up to 1 MiB per file. Deletions, renames and binary changes make the entire changeset ineligible for apply.
 
 ---
 

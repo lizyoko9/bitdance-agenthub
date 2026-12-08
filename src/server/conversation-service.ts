@@ -7,6 +7,7 @@ import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, or, sql } from 'dri
 import { db, schema } from '@/db/client'
 import type { ConversationRow, ConversationWithMeta, MessageRow } from '@/db/schema'
 import { PIN_LIMIT_PER_CONVERSATION } from '@/shared/constants'
+import { canEditIsolatedProject } from '@/shared/isolated-workspace'
 import type { MessagePart } from '@/shared/types'
 
 import { clearClaudeCodeSession, clearCodexSession } from './adapters/session-store'
@@ -17,7 +18,7 @@ import {
   type DeployCommandResult,
 } from './deploy-command-service'
 import { eventBus } from './event-bus'
-import type { IsolatedToolProfile } from './isolated-workspace-types'
+import { isIsolatedToolProfile, type IsolatedToolProfile } from './isolated-workspace-types'
 import { flushAllMessageParts } from './message-parts-flusher'
 import {
   newConversationId,
@@ -642,7 +643,7 @@ export async function sendMessage(
   options: { isolatedToolProfile?: IsolatedToolProfile } = {},
 ): Promise<SendMessageResult> {
   const { isolatedToolProfile } = options
-  if (isolatedToolProfile !== undefined && (isolatedToolProfile !== 'bash-only' || !args.isolatedWorkspace)) {
+  if (isolatedToolProfile !== undefined && (!isIsolatedToolProfile(isolatedToolProfile) || !args.isolatedWorkspace)) {
     throw new Error('实验工具集仅适用于隔离任务')
   }
   const conv = await db.query.conversations.findFirst({
@@ -818,6 +819,7 @@ async function prepareIsolatedRequest(conv: ConversationRow, args: SendMessageAr
   if (agent?.adapterName !== 'custom' || agent.isOrchestrator || !agent.modelId || !agent.modelProvider) {
     throw new Error('隔离任务需要已配置模型的普通 Custom Agent')
   }
+  if (!canEditIsolatedProject(agent)) throw new Error('当前 Agent 未获隔离项目修改权限')
   const workspace = await db.query.workspaces.findFirst({
     where: eq(schema.workspaces.conversationId, conv.id),
   })

@@ -4,6 +4,7 @@ import { Cpu, Globe, MessageSquareText, SlidersHorizontal, Sparkles, User, Wrenc
 import { useEffect, useState } from 'react'
 
 import { AgentCreateWizard } from '@/components/agent-create-wizard'
+import { IsolatedProjectPermission } from '@/components/isolated-project-permission'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -75,6 +76,7 @@ export function CreateAgentDialog({
   const [provider, setProvider] = useState<Provider>('deepseek')
   const [modelId, setModelId] = useState(PROVIDER_DEFAULTS.deepseek.defaultModel)
   const [toolNames, setToolNames] = useState<Set<string>>(new Set(DEFAULT_CUSTOM_AGENT_TOOLS))
+  const [isolatedProjectEdit, setIsolatedProjectEdit] = useState<boolean | null>(null)
   const [skillIds, setSkillIds] = useState<Set<string>>(new Set())
   const [availableSkills, setAvailableSkills] = useState<SkillRow[]>([])
   const [supportsVision, setSupportsVision] = useState(true)
@@ -112,6 +114,7 @@ export function CreateAgentDialog({
               : PROVIDER_DEFAULTS[p].defaultModel),
       )
       setToolNames(new Set(agent.toolNames))
+      setIsolatedProjectEdit(agent.isolatedProjectEdit ?? null)
       setSkillIds(new Set(agent.skillIds))
       setSupportsVision(agent.supportsVision)
       setApiKey(agent.apiKey ?? '')
@@ -125,6 +128,7 @@ export function CreateAgentDialog({
       setProvider('deepseek')
       setModelId(PROVIDER_DEFAULTS.deepseek.defaultModel)
       setToolNames(new Set(DEFAULT_CUSTOM_AGENT_TOOLS))
+      setIsolatedProjectEdit(null)
       setSkillIds(new Set())
       setSupportsVision(true)
       setApiKey('')
@@ -215,6 +219,7 @@ export function CreateAgentDialog({
             : PROVIDER_DEFAULTS[p].defaultModel),
     )
     setToolNames(new Set(draft.toolNames))
+    setIsolatedProjectEdit(null)
     setSkillIds(new Set(draft.skillIds))
     setSupportsVision(draft.supportsVision)
     setApiKey('')
@@ -306,6 +311,7 @@ export function CreateAgentDialog({
           modelProvider: isSdkAgent ? undefined : provider,
           modelId: isSdkAgent ? modelId.trim() || null : modelId.trim(),
           toolNames: Array.from(toolNames),
+          isolatedProjectEdit: isSdkAgent || agent.isOrchestrator ? null : isolatedProjectEdit,
           supportsVision,
           skillIds: Array.from(skillIds),
           apiKey: trimmedApiKey || null,
@@ -324,6 +330,7 @@ export function CreateAgentDialog({
           modelProvider: isSdkAgent ? undefined : provider,
           modelId: modelId.trim() || undefined,
           toolNames: Array.from(toolNames),
+          isolatedProjectEdit: isSdkAgent ? null : isolatedProjectEdit,
           supportsVision,
           skillIds: Array.from(skillIds),
           apiKey: trimmedApiKey || undefined,
@@ -680,14 +687,21 @@ export function CreateAgentDialog({
                   <div className="grid grid-cols-[80px_1fr] items-start gap-3">
                     <Label>工具集</Label>
                     <div className="space-y-2">
+                      {!agent?.isOrchestrator && (
+                        <IsolatedProjectPermission value={isolatedProjectEdit} toolNames={Array.from(toolNames)}
+                          onChange={setIsolatedProjectEdit} />
+                      )}
                       <div className="grid grid-cols-2 gap-1.5">
-                        {TOOL_PRESETS.map((preset) => {
-                          const active = isPresetActive(preset.tools)
+                        {TOOL_PRESETS.filter(preset => preset.id !== 'isolated-code' || !agent?.isOrchestrator).map((preset) => {
+                          const active = isPresetActive(preset.tools) && (preset.id !== 'isolated-code' || isolatedProjectEdit === true)
                           return (
                             <button
                               key={preset.id}
                               type="button"
-                              onClick={() => applyToolPreset(preset.tools)}
+                              onClick={() => {
+                                applyToolPreset(preset.tools)
+                                setIsolatedProjectEdit(preset.id === 'isolated-code' ? true : null)
+                              }}
                               className={cn(
                                 'rounded-md border px-2.5 py-2 text-left transition hover:border-foreground/30',
                                 active && 'border-primary bg-primary/5',

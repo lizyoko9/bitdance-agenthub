@@ -50,6 +50,7 @@ import {
 import { getToolDisplayName } from '@/lib/tool-display'
 import { emitUiCommand } from '@/lib/ui-command-events'
 import { cn } from '@/lib/utils'
+import { canEditIsolatedProject } from '@/shared/isolated-workspace'
 import { useAppStore, usePendingAttachments, usePendingPlanReviewForConversation, useTopLevelRunningRuns } from '@/stores/app-store'
 
 interface MentionTrigger {
@@ -321,8 +322,8 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
 
   const isGroup = conversation?.mode === 'group'
   const producer = conversation?.agentIds.length === 1 && agents[conversation.agentIds[0]]
-  const canRunIsolated = conversation?.mode === 'single' && producer && !producer.isOrchestrator &&
-    producer.adapterName === 'custom' && conversation.workspaceMode === 'local' && !!conversation.workspaceBoundPath
+  const canRunIsolated = conversation?.mode === 'single' && producer && canEditIsolatedProject(producer) &&
+    conversation.workspaceMode === 'local' && !!conversation.workspaceBoundPath
   const isolatedOptionConflict = !!replyTargetId || !!pendingQuote ||
     mentionedIds.length > 0 || pending.length > 0 || uploading.length > 0
 

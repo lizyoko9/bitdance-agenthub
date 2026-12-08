@@ -187,6 +187,10 @@ function checkedFinalSnapshot(snapshot: IsolatedSnapshot, includeUnsupportedPath
   return { files, unavailable, ambiguousPrefixes }
 }
 
+export function hasCompleteIsolatedInventory(snapshot: IsolatedSnapshot): boolean {
+  return checkedFinalSnapshot(snapshot, true).unavailable.size === 0
+}
+
 export function checkIsolatedFileDelivery(
   source: IsolatedSource,
   snapshot: IsolatedSnapshot,

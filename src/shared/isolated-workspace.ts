@@ -1,3 +1,14 @@
+/** A missing decision inherits the agent's existing editing permissions. */
+export function canEditIsolatedProject(agent: {
+  adapterName: string
+  isOrchestrator: boolean
+  toolNames: readonly string[]
+  isolatedProjectEdit?: boolean | null
+}): boolean {
+  return agent.adapterName === 'custom' && !agent.isOrchestrator
+    && (agent.isolatedProjectEdit ?? (agent.toolNames.includes('bash') && agent.toolNames.includes('fs_write')))
+}
+
 export type IsolatedChangesetStatus =
   | 'pending'
   | 'unsupported'

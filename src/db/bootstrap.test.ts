@@ -4,6 +4,28 @@ import { describe, expect, it } from 'vitest'
 import { bootstrapDatabase } from './bootstrap'
 import { BUILTIN_SKILLS } from './builtin-skills'
 
+it('adds a nullable isolated editing grant and preserves explicit and inherited permissions on restart', () => {
+  const sqlite = new Database(':memory:')
+  try {
+    bootstrapDatabase(sqlite)
+    sqlite.exec(`ALTER TABLE agents DROP COLUMN isolated_project_edit;
+      UPDATE agents SET tool_names='["fs_read"]' WHERE id='ag_frontend'`)
+    bootstrapDatabase(sqlite)
+    const read = sqlite.prepare('SELECT tool_names, isolated_project_edit FROM agents WHERE id=?')
+    const old = read.get('ag_frontend') as { tool_names: string; isolated_project_edit: number | null }
+    expect(old.isolated_project_edit).toBeNull()
+    expect(JSON.parse(old.tool_names)).not.toContain('bash')
+    expect(JSON.parse(old.tool_names)).not.toContain('fs_write')
+    sqlite.exec(`UPDATE agents SET isolated_project_edit=1, tool_names='[]' WHERE id='ag_frontend';
+      UPDATE agents SET isolated_project_edit=0 WHERE id='ag_reviewer'`)
+    bootstrapDatabase(sqlite)
+    expect(read.get('ag_frontend')).toEqual({ tool_names: '[]', isolated_project_edit: 1 })
+    expect(read.get('ag_reviewer')).toMatchObject({ isolated_project_edit: 0 })
+  } finally {
+    sqlite.close()
+  }
+})
+
 describe('bootstrapDatabase — skills migration (Phase 2)', () => {
   it('creates the skills table and seeds built-in skills', () => {
     const sqlite = new Database(':memory:')

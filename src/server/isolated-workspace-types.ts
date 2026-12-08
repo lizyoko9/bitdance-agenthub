@@ -21,7 +21,11 @@ export interface IsolatedSnapshot {
 export const ISOLATED_WORKSPACE_PATH = '/workspace'
 export const ISOLATED_WORKSPACE_TOOLS = ['fs_read', 'fs_list', 'fs_write', 'bash'] as const
 export type IsolatedWorkspaceTool = typeof ISOLATED_WORKSPACE_TOOLS[number]
-export type IsolatedToolProfile = 'bash-only'
+export type IsolatedToolProfile = 'bash-only' | 'file-tools-control'
+
+export function isIsolatedToolProfile(profile: unknown): profile is IsolatedToolProfile {
+  return profile === 'bash-only' || profile === 'file-tools-control'
+}
 export type ExecuteIsolatedTool = (name: IsolatedWorkspaceTool, args: unknown, signal: AbortSignal) => Promise<ToolResult>
 
 export function isIsolatedWorkspaceTool(name: string): name is IsolatedWorkspaceTool {

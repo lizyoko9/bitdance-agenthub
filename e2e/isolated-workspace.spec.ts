@@ -27,8 +27,10 @@ test('isolated task sends explicitly and reloads one digest-bound review', async
     { type: 'run.end', conversationId, runId, timestamp: 11, status: 'complete' },
   ]
 
+  let toolNames: string[] = []
+  let isolatedProjectEdit = true
   await page.route('**/api/agents', (route) => route.fulfill({ json: { agents: [{ id: agentId, name: '隔离测试 Agent',
-    avatar: '🤖', description: '仅测试', capabilities: [], systemPrompt: '', adapterName: 'custom', toolNames: ['fs_write'],
+    avatar: '🤖', description: '仅测试', capabilities: [], systemPrompt: '', adapterName: 'custom', toolNames, isolatedProjectEdit,
     skillIds: [], isBuiltin: false, isOrchestrator: false, createdAt: 1,
   }] } }))
   await page.route('**/api/conversations', (route) => route.fulfill({ json: { conversations: [conversation] } }))
@@ -114,4 +116,11 @@ test('isolated task sends explicitly and reloads one digest-bound review', async
   await page.getByTestId('composer-send').click()
   await expect.poll(() => sends.length).toBe(3)
   expect(sends[2]).not.toHaveProperty('isolatedWorkspace')
+
+  toolNames = ['fs_read', 'fs_write', 'bash']
+  isolatedProjectEdit = false
+  await page.reload()
+  await page.locator('aside').getByText(title, { exact: true }).click()
+  await expect(composer).toBeVisible()
+  await expect(isolated).toHaveCount(0)
 })

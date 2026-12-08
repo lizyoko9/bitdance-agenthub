@@ -100,6 +100,19 @@ describe('Custom adapter optional request policy', () => {
     expect(events.at(-1)?.type).toBe('run.usage')
   })
 
+  it('denies an unadvertised Bash call before publishing or executing it in an ordinary run', async () => {
+    fetchMock.mockResolvedValueOnce(toolResponse())
+    const beforeTool = vi.fn()
+    const events = await consume(new CustomAgentAdapter({ toolPolicy: { beforeTool } }), input({ toolNames: [] }))
+    expect(beforeTool).toHaveBeenCalledTimes(1)
+    expect(beforeTool).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'bash' }), expect.any(AbortSignal))
+    expect(tools.execute).not.toHaveBeenCalled()
+    expect(events.some(event => event.type === 'tool.call')).toBe(false)
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool.result', isError: true, result: expect.objectContaining({ kind: 'policy_denied', toolName: 'bash' }),
+    }))
+  })
+
   it('rejects the seventh tool before publishing or executing it and retains usage', async () => {
     fetchMock.mockImplementation(async () => toolResponse())
     const events: StreamEvent[] = []
@@ -211,6 +224,41 @@ describe('Custom adapter optional request policy', () => {
     for await (const event of stream) events.push(event)
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(tools.execute).not.toHaveBeenCalled()
+    expect(events.at(-1)?.type).toBe('run.usage')
+  })
+
+  it.each([1, 2])('applies the existing %i-call budget to the entire isolated correction batch', async maxCalls => {
+    fetchMock.mockResolvedValueOnce(done()).mockResolvedValueOnce(exchangeResponse([
+      { id: 'fix-first', command: 'first' }, { id: 'fix-second', command: 'second' },
+    ], 'Fix both drafts'))
+    const executeBash = vi.fn().mockResolvedValue({ ok: true, value: {} })
+    const executeIsolatedTool = vi.fn()
+    const confirmBatch = vi.fn()
+    const adapter = new CustomAgentAdapter({ maxTurns: 2, toolPolicy: createEvalToolPolicy(maxCalls) })
+    const stream = adapter.stream(input({ toolNames: ['bash'], executeIsolatedTool }), new AbortController().signal,
+      async () => ({ feedback: 'Repair the drafts', executeBash, confirmBatch }))
+    const events: StreamEvent[] = []
+    for await (const event of stream) events.push(event)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(executeIsolatedTool).not.toHaveBeenCalled()
+    expect(tools.execute).not.toHaveBeenCalled()
+    expect(executeBash).toHaveBeenCalledTimes(maxCalls)
+    expect(confirmBatch).toHaveBeenCalledTimes(maxCalls === 2 ? 1 : 0)
+    expect(events.filter(event => event.type === 'tool.call')).toHaveLength(maxCalls)
+    expect(events.at(-1)?.type).toBe('run.usage')
+  })
+
+  it('preserves an isolated draft on an unavailable correction response without executing or retrying', async () => {
+    fetchMock.mockResolvedValueOnce(done()).mockResolvedValueOnce(new Response('{}', { status: 429 }))
+    const action = { feedback: 'Fix the draft', executeBash: vi.fn(), confirmBatch: vi.fn() }
+    const adapter = new CustomAgentAdapter({ maxTurns: 3 })
+    const stream = adapter.stream(input({ toolNames: ['bash'], executeIsolatedTool: vi.fn() }),
+      new AbortController().signal, async () => action)
+    const events: StreamEvent[] = []
+    for await (const event of stream) events.push(event)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(action.executeBash).not.toHaveBeenCalled()
+    expect(action.confirmBatch).not.toHaveBeenCalled()
     expect(events.at(-1)?.type).toBe('run.usage')
   })
 

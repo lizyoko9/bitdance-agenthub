@@ -42,6 +42,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Textarea } from '@/components/ui/textarea'
 import type { SkillRow } from '@/db/schema'
 import { createAgent, fetchSkills } from '@/lib/api'
+import { IsolatedProjectPermission } from '@/components/isolated-project-permission'
 import { cn } from '@/lib/utils'
 import {
   AGENT_BUILDER_PROVIDER_DEFAULTS,
@@ -131,6 +132,7 @@ interface AgentFormState {
   modelProvider: AgentBuilderProvider
   modelId: string
   toolNames: AgentToolName[]
+  isolatedProjectEdit: boolean | null
   skillIds: string[]
   supportsVision: boolean
   apiKey: string
@@ -148,6 +150,7 @@ function draftToForm(draft: AgentConfigDraft): AgentFormState {
     modelProvider: draft.modelProvider ?? 'deepseek',
     modelId: draft.modelId ?? '',
     toolNames: [...draft.toolNames],
+    isolatedProjectEdit: null,
     skillIds: [...draft.skillIds],
     supportsVision: draft.supportsVision,
     apiKey: '',
@@ -166,6 +169,7 @@ function createScratchForm(): AgentFormState {
     modelProvider: 'deepseek',
     modelId: AGENT_BUILDER_PROVIDER_DEFAULTS.deepseek.defaultModel,
     toolNames: [...DEFAULT_CUSTOM_AGENT_TOOLS],
+    isolatedProjectEdit: null,
     skillIds: [],
     supportsVision: true,
     apiKey: '',
@@ -297,6 +301,7 @@ export function AgentStudio() {
         modelId: state.modelId.trim() || undefined,
         // SDK adapter 的普通工具由 service 清空，仅保留 opt-in 额外能力；这里整份传，service 过滤。
         toolNames: state.toolNames,
+        isolatedProjectEdit: sdk ? null : state.isolatedProjectEdit,
         skillIds: state.skillIds,
         supportsVision: state.supportsVision,
         apiKey: apiKey || undefined,
@@ -1281,16 +1286,21 @@ function AgentConfigForm({
           </div>
         ) : (
           <>
+            <IsolatedProjectPermission value={form.isolatedProjectEdit} toolNames={form.toolNames}
+              onChange={isolatedProjectEdit => patch({ isolatedProjectEdit })} />
             <div className="grid grid-cols-2 gap-1.5">
               {AGENT_TOOL_PRESETS.map((preset) => {
                 const active =
+                  (preset.id !== 'isolated-code' || form.isolatedProjectEdit === true) &&
                   form.toolNames.length === preset.tools.length &&
                   preset.tools.every((toolName) => form.toolNames.includes(toolName))
                 return (
                   <button
                     key={preset.id}
                     type="button"
-                    onClick={() => setToolNames([...preset.tools])}
+                    onClick={() => patch({
+                      toolNames: [...preset.tools], isolatedProjectEdit: preset.id === 'isolated-code' ? true : null,
+                    })}
                     className={cn(
                       'rounded-md border px-2.5 py-2 text-left transition hover:border-foreground/30',
                       active ? 'border-primary bg-primary/5' : '',

@@ -46,6 +46,7 @@ const DDL: string[] = [
     api_key TEXT,
     api_base_url TEXT,
     tool_names TEXT NOT NULL,
+    isolated_project_edit INTEGER,
     is_builtin INTEGER NOT NULL DEFAULT 0,
     is_orchestrator INTEGER NOT NULL DEFAULT 0,
     supports_vision INTEGER NOT NULL DEFAULT 0,
@@ -289,6 +290,7 @@ function ensureSchema(sqlite: Database.Database): void {
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN deployment_publish_dir TEXT`)
   safeAlter(sqlite, `ALTER TABLE app_settings ADD COLUMN deployment_public_base_url TEXT`)
   safeAlter(sqlite, `ALTER TABLE agents ADD COLUMN skill_ids TEXT NOT NULL DEFAULT '[]'`)
+  safeAlter(sqlite, `ALTER TABLE agents ADD COLUMN isolated_project_edit INTEGER`)
   safeAlter(sqlite, `ALTER TABLE skills ADD COLUMN source TEXT NOT NULL DEFAULT 'user'`)
   safeAlter(sqlite, `ALTER TABLE skills ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0`)
   safeAlter(sqlite, `ALTER TABLE skills ADD COLUMN source_uri TEXT`)
@@ -393,8 +395,8 @@ function ensureBuiltinSkills(sqlite: Database.Database): void {
 
 function upgradeBuiltinAgents(sqlite: Database.Database): void {
   const rows = sqlite
-    .prepare('SELECT id, tool_names, system_prompt FROM agents WHERE is_builtin = 1')
-    .all() as { id: string; tool_names: string; system_prompt: string }[]
+    .prepare('SELECT id, tool_names, system_prompt, isolated_project_edit FROM agents WHERE is_builtin = 1')
+    .all() as { id: string; tool_names: string; system_prompt: string; isolated_project_edit: number | null }[]
 
   const update = sqlite.prepare(
     'UPDATE agents SET tool_names = ?, system_prompt = ? WHERE id = ? AND is_builtin = 1',
@@ -413,7 +415,8 @@ function upgradeBuiltinAgents(sqlite: Database.Database): void {
     }
 
     for (const toolName of BUILTIN_TOOL_UPGRADES.get(row.id) ?? []) {
-      if (toolNames.includes(toolName)) continue
+      // A restart must preserve explicit grants and cannot restore a removed host editing capability.
+      if (row.isolated_project_edit !== null || toolName === 'bash' || toolName === 'fs_write' || toolNames.includes(toolName)) continue
       if (toolName === 'deploy_artifact') {
         const insertAfter = toolNames.indexOf('write_artifact')
         if (insertAfter >= 0) toolNames.splice(insertAfter + 1, 0, toolName)
