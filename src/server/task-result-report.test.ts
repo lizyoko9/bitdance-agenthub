@@ -1,5 +1,8 @@
+import path from 'node:path'
+
 import { describe, expect, it } from 'vitest'
 
+import type { WorkspaceRow } from '@/db/schema'
 import type { DispatchPlanItem, TaskResultReport } from '@/shared/types'
 
 import {
@@ -29,6 +32,12 @@ const completeReport: TaskResultReport = {
     },
   ],
 }
+
+const workspace: WorkspaceRow = {
+  id: 'ws_test', conversationId: 'conv_test', createdAt: 0,
+  mode: 'local', rootPath: path.resolve('sandbox'), boundPath: path.resolve('repo'),
+}
+const frontend = path.resolve('repo', 'frontend')
 
 describe('readTaskResultReportFromToolResult', () => {
   it('parses direct CustomAgent tool results', () => {
@@ -162,13 +171,14 @@ describe('evaluateTaskResultReport', () => {
           commands: [
             {
               command: 'pnpm test src/server/foo.test.ts',
-              cwd: 'E:/repo',
+              cwd: path.resolve('repo'),
               exitCode: 0,
               timedOut: false,
               isError: false,
             },
           ],
         },
+        workspace,
       ),
     ).toEqual({ ok: true })
   })
@@ -230,7 +240,7 @@ describe('evaluateTaskResultReport', () => {
       ),
     ).toEqual({
       ok: false,
-      error: 'Task "t1" has failed command evidence: mvn compile (exit 1)',
+      error: 'Task "t1" has failed command evidence: mvn compile [cwd=E:/repo] (exit 1)',
     })
   })
 
@@ -248,20 +258,21 @@ describe('evaluateTaskResultReport', () => {
           commands: [
             {
               command: 'pnpm build',
-              cwd: 'E:/repo/frontend',
+              cwd: frontend,
               exitCode: 1,
               timedOut: false,
               isError: false,
             },
             {
               command: 'pnpm build',
-              cwd: 'E:/repo/frontend',
+              cwd: frontend,
               exitCode: 0,
               timedOut: false,
               isError: false,
             },
           ],
         },
+        workspace,
       ),
     ).toEqual({ ok: true })
   })
@@ -280,7 +291,7 @@ describe('evaluateTaskResultReport', () => {
           commands: [
             {
               command: 'pnpm install',
-              cwd: 'E:/repo/frontend',
+              cwd: frontend,
               exitCode: 1,
               timedOut: false,
               isError: false,
@@ -288,7 +299,7 @@ describe('evaluateTaskResultReport', () => {
             },
             {
               command: 'pnpm build',
-              cwd: 'E:/repo/frontend',
+              cwd: frontend,
               exitCode: 1,
               timedOut: false,
               isError: true,
@@ -296,15 +307,62 @@ describe('evaluateTaskResultReport', () => {
             },
             {
               command: 'pnpm build',
-              cwd: 'E:/repo/frontend',
+              cwd: frontend,
               exitCode: 0,
               timedOut: false,
               isError: false,
             },
           ],
         },
+        workspace,
       ),
     ).toEqual({ ok: true })
+  })
+
+  describe('workspace-scoped verification', () => {
+    const command = 'pnpm test'
+    const passed = { command, cwd: frontend, isError: false, timedOut: false, exitCode: 0 }
+    const failed = { ...passed, cwd: './frontend', exitCode: 1 }
+    const other = { ...passed, cwd: 'backend' }
+    const required = task({ requiredCommands: [{ command, cwd: 'frontend' }] })
+    const report = { ...completeReport, commandsRun: [{ command, cwd: 'frontend', exitCode: 0 }],
+      tests: [{ command, passed: true }] }
+
+    it('keeps a failed directory blocked in either order, then accepts a retry there', () => {
+      const both = task({ requiredCommands: [failed, other] })
+      for (const commands of [[failed, other], [other, failed], [passed, other, failed]]) {
+        expect(evaluateTaskResultReport(both, report, { commands, fileWrites: [] }, workspace))
+          .toMatchObject({ ok: false, error: expect.stringContaining('frontend') })
+      }
+      expect(evaluateTaskResultReport(both, report, {
+        commands: [failed, other, passed], fileWrites: [],
+      }, workspace)).toEqual({ ok: true })
+    })
+
+    it('requires executable evidence despite a positive report and rejects misleading successes', () => {
+      for (const candidate of [
+        other, { ...passed, cwd: 'nested/frontend' }, { ...passed, cwd: '../frontend' },
+        { ...passed, command: 'echo pnpm test' }, { ...passed, command: 'pnpm test:other' },
+        { ...passed, prepare: true }, { ...passed, timedOut: true }, { ...passed, isError: true },
+      ]) {
+        for (const commands of [[candidate], [failed, candidate]]) {
+          expect(evaluateTaskResultReport(required, report, { commands, fileWrites: [] }, workspace).ok).toBe(false)
+        }
+      }
+      expect(evaluateTaskResultReport(required, report, { commands: [], fileWrites: [] }, workspace).ok).toBe(false)
+    })
+
+    it('matches the original command at its starting directory and preserves quoted whitespace', () => {
+      const check = (expected: string, actual: string, cwd: string) => evaluateTaskResultReport(
+        task({ requiredCommands: [{ command: expected }] }), completeReport,
+        { commands: [{ ...passed, command: actual, cwd }], fileWrites: [] }, workspace,
+      ).ok
+      expect(check(command, command, frontend)).toBe(false)
+      expect(check(command, command, path.resolve('repo'))).toBe(true)
+      expect(check('cd frontend && pnpm test', 'cd frontend && pnpm test', '.')).toBe(true)
+      expect(check('cd frontend && pnpm test', 'cd frontend && pnpm test', 'backend')).toBe(false)
+      expect(check('echo "a  b"', 'echo "a b"', '.')).toBe(false)
+    })
   })
 
   it('fails code tasks without successful runnable verification command evidence', () => {

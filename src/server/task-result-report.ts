@@ -1,10 +1,15 @@
+import path from 'node:path'
+
 import { z } from 'zod'
 
+import type { WorkspaceRow } from '@/db/schema'
 import {
   CODE_TASK_RUNNABLE_REQUIRED_EVIDENCE,
   isCodeImplementationTask,
 } from '@/server/dispatch-plan'
-import type { RunToolEvidence } from '@/server/dispatch-run-evidence'
+import type { RunCommandEvidence, RunToolEvidence } from '@/server/dispatch-run-evidence'
+import { IS_WINDOWS } from '@/server/platform'
+import { resolveSafePath } from '@/server/workspace-utils'
 import type { DispatchPlanItem, TaskResultReport } from '@/shared/types'
 
 export const REPORT_TASK_RESULT_TOOL_NAME = 'report_task_result'
@@ -134,6 +139,7 @@ export function evaluateTaskResultReport(
   task: DispatchPlanItem,
   report: TaskResultReport | undefined,
   evidence: RunToolEvidence = { fileWrites: [], commands: [] },
+  workspace?: WorkspaceRow,
 ): TaskResultReportEvaluation {
   if (!report) {
     return {
@@ -149,18 +155,24 @@ export function evaluateTaskResultReport(
     }
   }
 
-  const failedCommands = evidence.commands.filter(
-    (command, index) =>
-      !command.prepare &&
-      isFailedCommand(command) &&
-      !hasLaterSuccessfulCommand(command, index, evidence.commands),
-  )
+  // 只看同一目录中完整命令的最后一次实际执行。准备步骤和自报都不能替代验证。
+  const latest = new Map<string, RunCommandEvidence>()
+  const failedCommands: RunCommandEvidence[] = []
+  for (const command of evidence.commands) {
+    if (command.prepare) continue
+    const key = commandKey(command.command, command.cwd, workspace)
+    if (key !== null) latest.set(key, command)
+    else if (isFailedCommand(command)) failedCommands.push(command)
+  }
+  for (const command of latest.values()) {
+    if (isFailedCommand(command)) failedCommands.push(command)
+  }
   if (failedCommands.length > 0) {
     return {
       ok: false,
       error: `Task "${task.id}" has failed command evidence: ${failedCommands
         .map((command) =>
-          `${command.command} (${command.isError ? command.error ?? 'tool error' : command.timedOut ? 'timed out' : `exit ${command.exitCode}`})`,
+          `${command.command} [cwd=${command.cwd}] (${command.isError ? command.error ?? 'tool error' : command.timedOut ? 'timed out' : `exit ${command.exitCode}`})`,
         )
         .join('; ')}`,
     }
@@ -200,14 +212,15 @@ export function evaluateTaskResultReport(
     }
   }
 
-  const missingCommands = (task.requiredCommands ?? []).filter(
-    (required) => !hasSuccessfulCommandEvidence(required.command, report, evidence),
-  )
+  const missingCommands = (task.requiredCommands ?? []).filter((required) => {
+    const key = commandKey(required.command, required.cwd ?? '.', workspace)
+    return key === null || !latest.has(key)
+  })
   if (missingCommands.length > 0) {
     return {
       ok: false,
       error: `Task "${task.id}" report is missing successful command evidence: ${missingCommands
-        .map((required) => required.command)
+        .map((required) => required.cwd ? `${required.command} [cwd=${required.cwd}]` : required.command)
         .join('; ')}`,
     }
   }
@@ -244,25 +257,11 @@ function hasPathEvidence(
   return candidates.some((candidate) => pathsMatch(targetPath, candidate))
 }
 
-function hasSuccessfulCommandEvidence(
-  requiredCommand: string,
-  report: TaskResultReport,
-  evidence: RunToolEvidence,
-): boolean {
-  const reported = report.commandsRun?.some(
-    (command) => commandsMatch(requiredCommand, command.command) && command.exitCode === 0,
-  )
-  const tested = report.tests?.some(
-    (test) => commandsMatch(requiredCommand, test.command) && test.passed,
-  )
-  const recorded = evidence.commands.some(
-    (command) =>
-      commandsMatch(requiredCommand, command.command) &&
-      !command.isError &&
-      !command.timedOut &&
-      command.exitCode === 0,
-  )
-  return Boolean(reported || tested || recorded)
+function commandKey(command: string, cwd: string, workspace?: WorkspaceRow): string | null {
+  if (!cwd) return null
+  const dir = workspace ? resolveSafePath(workspace, cwd) : path.normalize(cwd)
+  if (dir === null) return null
+  return JSON.stringify([IS_WINDOWS ? dir.toLowerCase() : dir, command.trim()])
 }
 
 export function hasSuccessfulVerificationCommandEvidence(evidence: RunToolEvidence): boolean {
@@ -331,32 +330,10 @@ function isFailedCommand(command: RunToolEvidence['commands'][number]): boolean 
   return command.isError || command.timedOut || command.exitCode !== 0
 }
 
-function hasLaterSuccessfulCommand(
-  failed: RunToolEvidence['commands'][number],
-  failedIndex: number,
-  commands: RunToolEvidence['commands'],
-): boolean {
-  return commands
-    .slice(failedIndex + 1)
-    .some(
-      (command) =>
-        commandsMatch(failed.command, command.command) &&
-        !command.isError &&
-        !command.timedOut &&
-        command.exitCode === 0,
-    )
-}
-
 function pathsMatch(expected: string, actual: string): boolean {
   const e = normalizePath(expected)
   const a = normalizePath(actual)
   return a === e || a.endsWith(`/${e}`) || a.startsWith(`${e}/`)
-}
-
-function commandsMatch(expected: string, actual: string): boolean {
-  const e = normalizeCommand(expected)
-  const a = normalizeCommand(actual)
-  return a === e || a.includes(e)
 }
 
 function normalizePath(value: string): string {

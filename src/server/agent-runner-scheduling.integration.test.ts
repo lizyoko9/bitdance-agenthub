@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -44,7 +44,7 @@ interface Worker {
   holdAfterAbort?: boolean
   writeEvidence?: boolean
   writePath?: string
-  reportStatus?: 'complete' | 'blocked'
+  reportStatus?: 'complete' | 'failed' | 'blocked'
 }
 
 interface Scenario {
@@ -151,7 +151,7 @@ afterAll(() => {
   if (dataDir) rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function scenario(tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' | 'expectedOutputs' | 'inputs'>>, options: Partial<Worker> = {}) {
+async function scenario(tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' | 'expectedOutputs' | 'inputs' | 'requiredCommands'>>, options: Partial<Worker> = {}) {
   const orchestrator = await agents.createCustomAgent({ name: 'Offline planner', avatar: '🤖', description: 'Scheduling fixture',
     capabilities: [], systemPrompt: 'Plan observations, then summarize.', modelProvider: 'openai', modelId: 'fixture-model',
     toolNames: ['plan_tasks'], skillIds: [], apiKey: 'fixture-not-a-credential' })
@@ -195,6 +195,88 @@ function terminal(fixture: Scenario, id: string) {
 }
 
 describe('AgentRunner DAG scheduling through real conversation services', () => {
+  it.each([false, true])('gates two directories independently and resumes only after repair (%s)', async (repair) => {
+    const fixture = await scenario([
+      { id: 'verify', requiredCommands: [
+        { command: 'node check.cjs', cwd: 'frontend' },
+        { command: 'node check.cjs', cwd: 'backend' },
+      ] },
+      { id: 'waiting' },
+      { id: 'publish', dependsOn: ['verify'] },
+    ])
+    await started(fixture, ['verify', 'waiting'])
+    const worker = fixture.workers.get('verify')!
+    const root = worker.input!.workspacePath
+    for (const dir of ['frontend', 'backend']) mkdirSync(path.join(root, dir), { recursive: true })
+    writeFileSync(path.join(root, 'backend/check.cjs'), 'process.exit(0)')
+    writeFileSync(path.join(root, 'frontend/check.cjs'), repair
+      ? "const fs = require('node:fs'); if (!fs.existsSync('retry')) { fs.writeFileSync('retry', '1'); process.exit(1) }"
+      : 'process.exit(1)')
+    worker.finish.resolve()
+    await vi.waitFor(() => expect(terminal(fixture, 'verify')).toHaveLength(1), { timeout: 15000 })
+    expect(fixture.events.filter((e) => e.type === 'dispatch.start' && e.taskId === 'verify'))
+      .toHaveLength(repair ? 2 : 4)
+    if (repair) {
+      expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'complete' })
+      await started(fixture, ['publish'])
+    } else {
+      expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('frontend') })
+      expect(terminal(fixture, 'publish')).toEqual([expect.objectContaining({ status: 'skipped' })])
+      expect(fixture.workers.get('publish')?.input).toBeUndefined()
+    }
+  }, 20000)
+
+  it('reconciles a compound retry at its starting cwd and the actual check in the nested directory', async () => {
+    const command = 'cd frontend && node check.cjs'
+    const fixture = await scenario([
+      { id: 'verify', requiredCommands: [{ command, cwd: 'packages' }] },
+      { id: 'waiting' },
+    ])
+    await started(fixture, ['verify', 'waiting'])
+    const worker = fixture.workers.get('verify')!
+    const { runId, workspacePath } = worker.input!
+    const start = path.join(workspacePath, 'packages')
+    const dir = path.join(start, 'frontend')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(start, 'check.cjs'), 'process.exit(1)')
+    writeFileSync(path.join(dir, 'check.cjs'), 'process.exit(0)')
+    const failure = { exitCode: 1, isError: true, timedOut: false }
+    evidence.recordRunCommand(runId, { ...failure, command, cwd: start })
+    evidence.recordRunCommand(runId, { ...failure, command: 'node check.cjs', cwd: dir })
+    worker.finish.resolve()
+    await vi.waitFor(() => expect(terminal(fixture, 'verify')).toHaveLength(1), { timeout: 10000 })
+    expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'complete' })
+    expect(fixture.events.filter((e) => e.type === 'dispatch.start' && e.taskId === 'verify')).toHaveLength(1)
+  }, 15000)
+
+  it('cannot reuse a previous success after preparation is denied on the next attempt', async () => {
+    const { pendingBashCommands } = await import('./pending-bash-commands')
+    const fixture = await scenario([
+      { id: 'verify', requiredCommands: [{ command: 'cd frontend && node check.cjs' }] },
+      { id: 'waiting' },
+    ])
+    await started(fixture, ['verify', 'waiting'])
+    const worker = fixture.workers.get('verify')!
+    const dir = path.join(worker.input!.workspacePath, 'frontend')
+    mkdirSync(dir, { recursive: true })
+    // First verification succeeds but leaves a package requiring preparation on retry.
+    writeFileSync(path.join(dir, 'check.cjs'), "require('node:fs').writeFileSync('package.json', '{}')")
+    worker.reportStatus = 'failed'
+    const unsubscribe = eventBus.subscribe(({ event }) => {
+      if (event.conversationId !== fixture.conversationId) return
+      if (event.type === 'dispatch.start' && event.taskId === 'verify') worker.reportStatus = 'complete'
+      if (event.type === 'bash_command.pending') setImmediate(() => pendingBashCommands.reject(event.pendingCommand.id))
+    })
+    try {
+      worker.finish.resolve()
+      await vi.waitFor(() => expect(terminal(fixture, 'verify')).toHaveLength(1), { timeout: 10000 })
+      expect(fixture.events.filter((event) => event.type === 'bash_command.pending')).toHaveLength(3)
+      expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('pnpm install') })
+    } finally {
+      unsubscribe()
+    }
+  }, 15000)
+
   it('releases C after A semantic completion while unrelated B remains active', async () => {
     const fixture = await scenario([{ id: 'A' }, { id: 'B' }, { id: 'C', dependsOn: ['A'] }])
     await started(fixture, ['A', 'B'])

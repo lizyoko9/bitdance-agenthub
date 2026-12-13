@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 
 import { and, desc, eq, gt, inArray } from 'drizzle-orm'
@@ -1366,6 +1366,8 @@ async function runChildTask(
         task,
         attemptEvaluation.rawResult,
         aggregateEvidence,
+        ctx.workspace,
+        attemptEvaluation.verificationResults,
       )
       let currentEvaluation: ChildAttemptEvaluation = {
         ...attemptEvaluation,
@@ -1502,7 +1504,7 @@ async function runChildTaskAttempt(
   task: DispatchPlanItem,
   prompt: string,
   ctx: ChildDagContext,
-): Promise<ChildAttemptEvaluation> {
+): Promise<Omit<ChildAttemptEvaluation, 'result'>> {
   const { runId: childRunId, promise } = AgentRunner.run({
     agentId: task.agentId,
     conversationId: ctx.conversationId,
@@ -1531,14 +1533,15 @@ async function runChildTaskAttempt(
       ? []
       : await runRequiredCommands(task, childRunId, ctx)
   const evidence = getRunToolEvidence(childRunId)
-  const result = evaluateChildTaskResult(task, raw, evidence)
-  return { rawResult: raw, result, evidence, verificationResults }
+  return { rawResult: raw, evidence, verificationResults }
 }
 
 function evaluateChildTaskResult(
   task: DispatchPlanItem,
   result: DispatchTaskResult,
-  evidence: RunToolEvidence = { fileWrites: [], commands: [] },
+  evidence: RunToolEvidence,
+  workspace: WorkspaceRow,
+  verificationResults: VerificationCommandResult[],
 ): DispatchTaskResult {
   if (result.status !== 'complete') {
     return result
@@ -1546,14 +1549,18 @@ function evaluateChildTaskResult(
 
   const outputArtifacts = bindImplicitSingleOutput(task, result)
   const reportEvaluation = evidenceGatesEnabled()
-    ? evaluateTaskResultReport(task, result.taskReport, evidence)
+    ? evaluateTaskResultReport(task, result.taskReport, evidence, workspace)
     : evaluateSelfReportedTaskResult(task, result.taskReport)
-  if (!reportEvaluation.ok) {
+  // 准备失败或工作区缺失时本轮没有命令回执，不能借上轮成功过关。
+  const failed = verificationResults.find((entry) => !entry.ok)
+  if (failed || !reportEvaluation.ok) {
     return {
       ...result,
       outputArtifacts,
       status: 'failed',
-      error: reportEvaluation.error,
+      error: failed && result.taskReport?.status === 'complete'
+        ? `Verification failed: ${failed.command}${failed.cwd ? ` [cwd=${failed.cwd}]` : ''} (${failed.error ?? 'unknown error'})`
+        : reportEvaluation.error,
     }
   }
 
@@ -1621,18 +1628,17 @@ async function runRequiredCommands(
 
   const results: VerificationCommandResult[] = []
   for (const required of task.requiredCommands) {
-    const expanded = expandRequiredCommand(required)
-    const commandResults: VerificationCommandResult[] = []
-
+    let expanded: ReturnType<typeof expandRequiredCommand>
     let prepare: { command: string; cwd?: string } | null
     try {
+      expanded = expandRequiredCommand(required, workspace)
       prepare = expanded.commands.some((command) => /\b(?:pnpm|npm|yarn)\s+install\b/i.test(command))
         ? null
         : buildPrepareCommand(workspace, expanded.cwd)
     } catch (err) {
       const prepareResult: VerificationCommandResult = {
         command: 'prepare workspace',
-        cwd: expanded.cwd,
+        cwd: required.cwd,
         exitCode: null,
         timedOut: false,
         ok: false,
@@ -1655,10 +1661,10 @@ async function runRequiredCommands(
         true,
       )
       results.push(prepareResult)
-      commandResults.push(prepareResult)
       if (!prepareResult.ok) continue
     }
 
+    let failed: VerificationCommandResult | undefined
     for (const command of expanded.commands) {
       const commandResult = await runSupervisorCommand(
         {
@@ -1672,15 +1678,16 @@ async function runRequiredCommands(
         false,
       )
       results.push(commandResult)
-      commandResults.push(commandResult)
-      if (!commandResult.ok) break
+      if (!commandResult.ok) {
+        failed = commandResult
+        break
+      }
     }
 
-    const failed = commandResults.find((result) => !result.ok)
-    const cwd = commandResults[0]?.cwd ?? required.cwd
+    // Bash 已记录每个子命令的实际目录，整条计划命令在切换目录前的起点对账。
     recordRunCommand(runId, {
       command: required.command,
-      cwd: cwd ?? getEffectiveCwd(workspace),
+      cwd: expanded.startCwd,
       exitCode: failed ? (failed.exitCode ?? null) : 0,
       timedOut: failed?.timedOut ?? false,
       isError: Boolean(failed),
@@ -1712,24 +1719,24 @@ async function runSupervisorCommand(
   return toVerificationCommandResult(result, command, prepare)
 }
 
-function expandRequiredCommand(required: NonNullable<DispatchPlanItem['requiredCommands']>[number]): {
-  cwd?: string
-  commands: string[]
-} {
-  let cwd = required.cwd
+function expandRequiredCommand(
+  required: NonNullable<DispatchPlanItem['requiredCommands']>[number],
+  workspace: WorkspaceRow,
+): { startCwd: string; cwd: string; commands: string[] } {
+  const startCwd = assertPathWithinWorkspace(workspace, required.cwd ?? '.')
+  let cwd = startCwd
   let command = required.command.trim()
-  const cdMatch = command.match(/^cd\s+("?[^"&;]+"?)\s*&&\s*(.+)$/i)
-  if (cdMatch && !cwd) {
-    cwd = cdMatch[1].replace(/^"|"$/g, '')
-    command = cdMatch[2].trim()
+  const cd = command.match(/^cd\s+(?:"([^"]+)"|'([^']+)'|([^"'&;]+?))\s*&&\s*(.+)$/i)
+  if (cd) {
+    if (!statSync(startCwd).isDirectory()) throw new Error(`cwd is not a directory: ${startCwd}`)
+    cwd = assertPathWithinWorkspace(workspace, path.resolve(startCwd, cd[1] ?? cd[2] ?? cd[3]))
+    command = cd[4].trim()
   }
-  return {
-    cwd,
-    commands: command
-      .split(/\s+&&\s+/)
-      .map((part) => part.trim())
-      .filter(Boolean),
+  const commands = command.split(/\s+&&\s+/).map((part) => part.trim()).filter(Boolean)
+  if (!commands.length || commands.slice(0, -1).some(part => /^cd(?:\s|$)/i.test(part))) {
+    throw new Error('Use a separate required command with cwd for each verification directory')
   }
+  return { startCwd, cwd, commands }
 }
 
 function buildPrepareCommand(
