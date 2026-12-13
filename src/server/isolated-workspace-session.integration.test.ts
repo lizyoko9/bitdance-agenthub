@@ -186,7 +186,14 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
       expect(events.some((event) => event.type === 'tool.call' && event.toolName === 'deploy_workspace')).toBe(false)
       const results = events.filter((event) => event.type === 'tool.result')
       expect(results).toHaveLength(calls.length)
-      expect(results[1].result).toMatchObject({ stdout: 'from bash\n', exitCode: 0 })
+      expect(results[1].result).toMatchObject({ output: 'from bash\n', stdout: 'from bash\n', exitCode: 0 })
+      const next = JSON.parse(String(fetchMock.mock.calls[2][1]?.body)) as {
+        messages: { role: string; tool_call_id?: string; content: string }[]
+      }
+      const read = next.messages.find(message => message.role === 'tool' && message.tool_call_id === results[1].callId)
+      const projected = JSON.parse(read!.content)
+      expect(projected).not.toHaveProperty('output')
+      expect({ ...projected, output: projected.stdout }).toEqual(results[1].result)
       expect(results[3].result).toMatchObject({ stdout: 'addition\n', exitCode: 0 })
       expect(results[4].result).toMatchObject({ kind: 'policy_denied' })
       expect(readFileSync(path.join(source, 'shared.txt'), 'utf8')).toBe('original content\n')

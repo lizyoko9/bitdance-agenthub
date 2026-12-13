@@ -21,7 +21,7 @@ import {
   buildArchivedBashContextResult, createCustomContextBudget, resolveCustomContextBudgetEnabled, trimCustomRunContext,
   type CustomContextArchiveResult, type CustomContextExchange,
 } from './custom-context-budget'
-import type { PreparedCustomProjection } from './custom-context-projection'
+import { projectCustomToolResult, type PreparedCustomProjection } from './custom-context-projection'
 import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './types'
 
 /**
@@ -104,7 +104,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     const apiTools = toolDefs.map((tool) => {
       if (isolatedTools && tool.name === 'bash') return toApiTool({
         ...tool,
-        description: 'Execute a command with /bin/sh in the isolated Linux project copy. cwd must stay inside /workspace. stdout and stderr share a 10,000-character preview. Inspect status, exitCode, failure and truncation flags. A truncated result may include outputFiles with paths for bounded reads through bash.',
+        description: 'Run /bin/sh in the isolated Linux project copy. Keep cwd in /workspace. Read stdout/stderr (shared 10,000-char preview). Duplicate output may be omitted. Check status, exitCode, failure and truncation flags. For truncation, use bash for bounded reads of outputFiles if present.',
       })
       if (!isolatedTools || tool.name !== 'fs_read') return toApiTool(tool)
       return toApiTool({
@@ -540,7 +540,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         messages.push({
           role: 'tool',
           tool_call_id: tc.id,
-          content: JSON.stringify(value),
+          content: JSON.stringify(projectCustomToolResult(tc.name, value, result.ok ? result.isError : true)),
         })
       }
       if (budget || recordProjection) {

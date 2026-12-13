@@ -48,8 +48,8 @@ function chunk(choices: unknown[], usage?: unknown) {
 
 const done = () => response([chunk([{ index: 0, delta: { content: 'Done' }, finish_reason: 'stop' }])])
 
-const toolResponse = (finishReason: string | null = 'tool_calls') => response([
-  chunk([{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call-tool', type: 'function', function: { name: 'bash', arguments: '{"command":"pwd"}' } }] }, finish_reason: finishReason }]),
+const toolResponse = (finishReason: string | null = 'tool_calls', name = 'bash') => response([
+  chunk([{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call-tool', type: 'function', function: { name, arguments: '{"command":"pwd"}' } }] }, finish_reason: finishReason }]),
   chunk([], { prompt_tokens: 10, completion_tokens: 2 }),
 ])
 
@@ -145,6 +145,67 @@ describe('Custom adapter optional request policy', () => {
     expect(events.find((event) => event.type === 'tool.result')).toMatchObject({
       result: { exitCode: 23, output: 'STATUS: OK\nRESULT: complete\n' }, isError: false,
     })
+  })
+
+  const singleStream = {
+    cwd: '/workspace', command: 'pwd', exitCode: 0, status: 'completed', isError: false,
+    timedOut: false, aborted: false, signal: null, truncated: false, stdoutTruncated: false, stderrTruncated: false,
+    output: '/workspace\n', stdout: '/workspace\n', stderr: '',
+  }
+
+  it.each([false, true])('projects only complete single-stream Bash successes, isolated=%s', async isolated => {
+    const execute = isolated ? vi.fn() : tools.execute
+    const results = [
+      { isError: false, value: singleStream },
+      { isError: false, value: { ...singleStream, stdout: '', stderr: singleStream.output } },
+      { isError: true, value: { ...singleStream, exitCode: 23, status: 'failed', isError: true, failure: { kind: 'nonzero_exit' } } },
+      { isError: false, value: { ...singleStream, truncated: true, stdoutTruncated: true,
+        ...(isolated ? { outputFiles: { status: 'unavailable' } } : { outputArchive: { status: 'unavailable' } }) } },
+    ]
+    for (const result of results) execute.mockResolvedValueOnce({ ok: true, ...result })
+    fetchMock.mockResolvedValueOnce(exchangeResponse(results.map((_, i) => ({ id: 'cmd-' + i, command: 'pwd' })), 'batch'))
+    const events = await consume(new CustomAgentAdapter({ contextBudgetEnabled: true, bashOutputArchiveEnabled: true }),
+      input({ toolNames: ['bash'], executeIsolatedTool: isolated ? execute : undefined }))
+    expect(execute).toHaveBeenCalledTimes(results.length)
+    const observations = events.filter(event => event.type === 'tool.result')
+    const request = JSON.parse(String(fetchMock.mock.calls[1][1]?.body))
+    const replies = request.messages.filter((message: RequestMessage) => message.role === 'tool')
+    results.forEach(({ isError, value }, i) => {
+      const { output, ...rest } = value
+      expect(output).toBe('/workspace\n')
+      expect(observations[i]).toMatchObject({ callId: 'cmd-' + i, result: value, isError })
+      expect(replies[i]).toMatchObject({ tool_call_id: 'cmd-' + i, content: JSON.stringify(i < 2 ? rest : value) })
+    })
+  })
+
+  it.each([
+    ['another tool', {}, false, 'fs_read'],
+    ['missing wrapper flag', {}, undefined, 'bash'],
+    ['wrapper error', {}, true, 'bash'],
+    ['legacy value', { stdout: undefined, stderr: undefined }, false, 'bash'],
+    ['missing truncation flag', { stdoutTruncated: undefined }, false, 'bash'],
+    ['missing interruption flag', { signal: undefined }, false, 'bash'],
+    ['empty output', { output: '', stdout: '' }, false, 'bash'],
+    ['mixed streams', { stderr: 'warning' }, false, 'bash'],
+    ['annotation', { output: singleStream.output + '[STOPPED background processes]' }, false, 'bash'],
+    ['whitespace mismatch', { output: '/workspace' }, false, 'bash'],
+    ['nonzero exit', { exitCode: 23 }, false, 'bash'],
+    ['failed status', { status: 'failed' }, false, 'bash'],
+    ['error field', { isError: true }, false, 'bash'],
+    ['failure metadata', { failure: { kind: 'timeout' } }, false, 'bash'],
+    ['timeout', { timedOut: true }, false, 'bash'],
+    ['abort', { aborted: true }, false, 'bash'],
+    ['signal', { signal: 'SIGTERM' }, false, 'bash'],
+    ['global truncation', { truncated: true }, false, 'bash'],
+    ['pipe truncation', { stderrTruncated: true }, false, 'bash'],
+  ] as const)('keeps the complete observation for %s', async (_label, patch, isError, name) => {
+    const value = Object.freeze({ ...singleStream, ...patch })
+    tools.execute.mockResolvedValueOnce({ ok: true, value, isError })
+    fetchMock.mockResolvedValueOnce(toolResponse('tool_calls', name))
+    const events = await consume(new CustomAgentAdapter(), input({ toolNames: [name] }))
+    expect(events.find(event => event.type === 'tool.result')).toMatchObject({ result: value, isError: isError === true })
+    const request = JSON.parse(String(fetchMock.mock.calls[1][1]?.body))
+    expect(request.messages.find((message: RequestMessage) => message.role === 'tool')?.content).toBe(JSON.stringify(value))
   })
 
   it.each([true, false, undefined])('translates obtained-result error metadata %s without discarding value or stopping the tool loop', async (isError) => {

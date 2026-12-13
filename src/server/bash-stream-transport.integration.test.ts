@@ -38,10 +38,10 @@ const bodies: string[] = []
 const receipts: Record<string, unknown> = {}
 const fetchMock = vi.fn<typeof fetch>()
 
-function response(tool: boolean): Response {
+function response(tool: boolean, bashCommand: string): Response {
   const delta = tool
     ? { tool_calls: [{ index: 0, id: 'pipe-observation', type: 'function', function: {
-        name: 'bash', arguments: JSON.stringify({ command }),
+        name: 'bash', arguments: JSON.stringify({ command: bashCommand }),
       } }] }
     : { content: 'Offline transport probe finished.' }
   const chunk = { id: 'offline-pipe-response', object: 'chat.completion.chunk', created: 1,
@@ -54,6 +54,7 @@ function response(tool: boolean): Response {
 beforeAll(async () => {
   dataDir = mkdtempSync(path.join(tmpdir(), 'agenthub-bash-stream-transport-'))
   vi.stubEnv('AGENTHUB_DATA_DIR', dataDir)
+  vi.stubEnv('AGENTHUB_CUSTOM_CONTEXT_TRACE', 'on')
   vi.stubEnv('SHELL', '/bin/sh')
   ;[client, conversations, agents, { eventBus }, { CustomAgentAdapter }, streamRoute] = await Promise.all([
     import('@/db/client'), import('./conversation-service'), import('./agent-service'),
@@ -63,12 +64,6 @@ beforeAll(async () => {
 
 beforeEach(() => {
   bodies.length = 0
-  fetchMock.mockReset().mockImplementation(async (_url, init) => {
-    if (typeof init?.body !== 'string') throw new Error('Offline SDK transport requires a serialized body')
-    bodies.push(init.body)
-    if (bodies.length > 2) throw new Error('Offline probe exceeded its two fake responses')
-    return response(bodies.length === 1)
-  })
   vi.stubGlobal('fetch', fetchMock)
   useAppStore.setState({ messages: {}, messageIdsByConv: {}, runsByConv: {}, conversations: {}, agents: {} })
 })
@@ -87,7 +82,13 @@ afterAll(() => {
   if (dataDir) rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function observeNativeRun() {
+async function observeNativeRun(bashCommand = command) {
+  fetchMock.mockReset().mockImplementation(async (_url, init) => {
+    if (typeof init?.body !== 'string') throw new Error('Offline SDK transport requires a serialized body')
+    bodies.push(init.body)
+    if (bodies.length > 2) throw new Error('Offline probe exceeded its two fake responses')
+    return response(bodies.length === 1, bashCommand)
+  })
   adapters.current = new CustomAgentAdapter({ maxTurns: 2, maxRetries: 0 })
   const agent = await agents.createCustomAgent({
     name: 'Offline Bash pipe probe', avatar: '🔬', description: 'No model or network requests',
@@ -125,6 +126,27 @@ async function observeNativeRun() {
 }
 
 describe.skipIf(process.platform === 'win32')('Native Bash streams through offline production consumers', () => {
+  it.each(['stdout', 'stderr'])('omits only the duplicate %s in the Custom request and its saved snapshot', async stream => {
+    const { end, toolEvent, messages, wire } = await observeNativeRun(`printf '%s\\n' 'STATUS: completed 中文😀'${stream === 'stderr' ? ' >&2' : ''}`)
+    const original = toolEvent.result as Record<string, unknown>
+    expect(original).toMatchObject({ output: stdout, [stream]: stdout, status: 'completed', isError: false })
+    const projected = { ...original }
+    delete projected.output
+    const request = JSON.parse(bodies[1])
+    const toolMessage = request.messages.find((message: { role: string }) => message.role === 'tool')
+    expect(toolMessage.tool_call_id).toBe(toolEvent.callId)
+    expect(JSON.parse(toolMessage.content)).toEqual(projected)
+    const { readCustomContextProjections } = await import('./custom-context-projection-service')
+    const [snapshot] = readCustomContextProjections(toolEvent.conversationId, end.runId, 2)!
+    expect(JSON.parse(snapshot.requestJson!)).toEqual(request)
+    expect(snapshot.provenance).toMatchObject({ exchanges: [{ calls: [{ id: toolEvent.callId, compacted: false }] }] })
+    toolMessage.content = JSON.stringify(original)
+    expect(Buffer.byteLength(bodies[1])).toBeLessThan(Buffer.byteLength(JSON.stringify(request)))
+    const persisted = messages.find(message => message.id === toolEvent.messageId)
+    expect(persisted?.parts.find(part => part.type === 'tool_result')).toMatchObject({ result: original })
+    expect(wire).toContain(JSON.stringify(toolEvent))
+  })
+
   it('preserves real pipe observations in the next Custom request, SQLite, SSE and store', async () => {
     const { toolEvent, messages, wire } = await observeNativeRun()
     expect(toolEvent).toMatchObject({ isError: false, result: {
