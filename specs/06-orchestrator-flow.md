@@ -238,6 +238,8 @@ const planTasksTool: ToolDef = {
 
 **验收命令执行状态**：命令验证同时检查 ToolResult 的执行错误 metadata、payload 中的超时/中止/信号/失败分类及退出码；中止或超时后即使最终 exitCode=0 也不得通过。诊断保留已取得的退出码与输出，命令执行失败不等于工具未取得结果。
 
+**命令证据的归属**。Hub 按工作目录和完整命令分别记录最后一次执行结果。相对目录以当前工作区的有效根目录解析，省略目录时使用该根目录。对于 `cwd=packages` 下的 `cd frontend && pnpm test`，整条命令记在起点 `packages`，实际执行的 `pnpm test` 记在 `packages/frontend`。需要在多个目录间切换时应分开声明各自的 `cwd`。同一子任务重试时，只有相同目录下的同一条命令成功，才能消除先前失败。准备步骤和模型自报不算验证。本轮必跑命令因缺少工作区、准备失败或执行失败而未通过时，旧成功记录不能放行。
+
 **评测开关**：服务端以 `AGENTHUB_EVAL_EVIDENCE_GATES=off` 启动时关闭证据门，仅供评测对照组（见 `eval/README.md`）使用：不自动执行 `requiredCommands`，不做 report / 命令 / 目标路径 / required project output 的证据判定。子任务结果只看它自己的上报——未调用 `report_task_result` 或 report 为 `complete` 都算 `complete`，report 为 `failed/blocked` 仍判 `failed`。plan 阶段的校验不受影响。默认（未设置或其他值）证据门开启。
 
 **artifact 注入**：

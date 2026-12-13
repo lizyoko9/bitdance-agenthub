@@ -113,6 +113,19 @@ Supervisor-required command verification MUST fail for failed tool-result metada
 - **WHEN** a required command exits with zero without failure or interruption evidence
 - **THEN** verification retains the existing successful result.
 
+#### Scenario: Several directories run the same required command
+- **WHEN** one directory fails and a sibling directory succeeds in either order
+- **THEN** the failed directory remains blocked until the same full command succeeds there
+- **AND** a prepare step, a command containing the required text or the child's own report cannot replace verification.
+
+#### Scenario: A compound verification starts in a declared directory
+- **WHEN** the command begins with a supported directory change such as `cd frontend && node check.cjs` under `packages`
+- **THEN** the original command is matched at `packages` and the actual check runs and is recorded at `packages/frontend`.
+
+#### Scenario: A retry cannot run its verification
+- **WHEN** a previous attempt succeeded at a required command but the current attempt lacks a workspace or fails preparation
+- **THEN** the current attempt cannot use the earlier success to pass the gate.
+
 
 ### Requirement: DAG scheduling SHALL react to individual task completion
 
