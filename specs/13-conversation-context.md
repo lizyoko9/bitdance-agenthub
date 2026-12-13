@@ -142,6 +142,16 @@ const history = await buildHistoryFor(agent.id, args.conversationId, {
 
 被 Orchestrator 分派的 sub-agent（`args.overridePrompt` 已设）**跳过** `buildHistoryFor`——它已由 spec 06 的 `buildSubAgentPrompt` 拿到隔离上下文（`<recent_conversation>` + pinned + artifacts + task），再注入完整历史既重复烧 token、又破坏 spec 06 的隔离。只有普通会话轮次（用户直发 / @mention）才注入历史。
 
+### 当前任务的约束与进度
+
+调度期间，Hub 将触发文本独立放在子任务的 `<original_request>` 中。最近消息和置顶消息按触发 ID 去重。修改计划时保留当前分工和验收契约。只有成功产生新计划、且该版或后续修订版获批的意见才进入 `<approved_revisions>`。草稿被拒或重排没有产生计划时，不把该意见当作已批准要求。每组修订最多保留最近 8 条完整意见，合计最多 8,000 个 UTF-16 码元，标记早期省略条数。
+
+子任务重试、补救规划与最终汇总携带 `<task_progress>`。声明的命令按当次批准的顺序关联到主管实际执行的目录和命令，区分执行成功、失败、待验及验收关闭。验收项单列模型自报通过、自报失败或尚未报告。该块最多 8 KiB，优先展示未完成的任务并标注省略。原始验收逻辑继续使用完整证据。同一任务 ID 重新规划后以新版本的执行结果为准。
+
+普通和隔离 Custom 单 Agent 的自动文件交付计划由 Runner 通过 `AdapterInput.fileTaskPlan` 传入。两批工具之后，模型请求末尾可带一条临时 `<file_task_progress>`，包含目标、待验要求、工具成功与失败计数和已观察到的目标写入。命令正常退出不证明已写入，写入也不能代替最终内容校验。每次最多 2,048 个 UTF-8 字节，含消息外壳与分隔符。T02 先按原规则处理工具交换，剩余预算不够时省略进度。开启 T05 时保留与实际请求一致的快照。补救请求和显式评测请求策略跳过进度提示。
+
+上述状态随当前任务结束释放，无新增聊天消息、长期记忆或模型请求。当前版本不将附件、问答工具回复或任意自由文本自动转换成可执行的验收条件。
+
 ---
 
 ## System prompt 装配顺序（含 Skills · Phase 2）
