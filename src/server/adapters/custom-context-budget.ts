@@ -93,7 +93,7 @@ export function createCustomContextBudget(
   }
 }
 
-function estimateMessageTokens(message: ChatCompletionMessageParam): number {
+export function estimateMessageTokens(message: ChatCompletionMessageParam): number {
   if (message.role !== 'user' || !Array.isArray(message.content)) {
     return estimateTokens(`${JSON.stringify(message)},`)
   }

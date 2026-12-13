@@ -60,6 +60,8 @@ class ControlledAdapter implements AgentPlatformAdapter {
   readonly name = 'mock' as const
   readonly plans = new Map<string, DispatchPlanItem[]>()
   readonly workers = new Map<string, Worker>()
+  readonly planPrompts: string[] = []
+  readonly aggregatePrompts: string[] = []
   active = 0
   peak = 0
 
@@ -69,11 +71,13 @@ class ControlledAdapter implements AgentPlatformAdapter {
     yield { ...base, type: 'message.start', messageId, runId: input.runId, agentId: input.agentId }
     const plan = this.plans.get(input.agentId)
     if (plan && input.toolNames.includes('plan_tasks')) {
+      this.planPrompts.push(input.prompt)
       yield { ...base, type: 'tool.call', messageId, callId: `${messageId}-plan`, toolName: 'plan_tasks', args: { reasoning: 'Independent deferred observations follow explicit prerequisites.', tasks: plan } }
       return
     }
     const worker = this.workers.get(input.agentId)
     if (!worker) {
+      if (!input.toolNames.includes('plan_tasks')) this.aggregatePrompts.push(input.prompt)
       yield { ...base, type: 'part.start', messageId, partIndex: 0, part: { type: 'text', content: 'Fixture dispatch settled.' } }
       yield { ...base, type: 'part.end', messageId, partIndex: 0 }
       yield { ...base, type: 'message.end', messageId }
@@ -151,7 +155,11 @@ afterAll(() => {
   if (dataDir) rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function scenario(tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' | 'expectedOutputs' | 'inputs' | 'requiredCommands'>>, options: Partial<Worker> = {}) {
+async function scenario(
+  tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' | 'expectedOutputs' | 'inputs' | 'requiredCommands'>>,
+  options: Partial<Worker> = {},
+  request: { content?: string; manualReview?: boolean } = {},
+) {
   const orchestrator = await agents.createCustomAgent({ name: 'Offline planner', avatar: '🤖', description: 'Scheduling fixture',
     capabilities: [], systemPrompt: 'Plan observations, then summarize.', modelProvider: 'openai', modelId: 'fixture-model',
     toolNames: ['plan_tasks'], skillIds: [], apiKey: 'fixture-not-a-credential' })
@@ -175,15 +183,29 @@ async function scenario(tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' |
   fixture.unsubscribe = eventBus.subscribe(({ event }) => {
     if (event.conversationId !== conversation.id) return
     fixture.events.push(event)
-    if (event.type === 'dispatch.plan.pending') setImmediate(() => pending.approve(event.pendingPlan.id))
+    if (event.type === 'dispatch.plan.pending' && !request.manualReview) setImmediate(() => pending.approve(event.pendingPlan.id))
     if (event.type === 'run.start' && !event.parentRunId) fixture.rootId = event.runId
     if (event.type === 'run.end' && event.runId === fixture.rootId) fixture.ended.resolve(event)
   })
   scenarios.push(fixture)
-  const sent = await conversations.sendMessage({ conversationId: conversation.id, content: 'Coordinate these observations.' })
+  const sent = await conversations.sendMessage({ conversationId: conversation.id, content: request.content ?? 'Coordinate these observations.' })
   expect(sent.runIds).toHaveLength(1)
   fixture.rootId = sent.runIds[0]
   return fixture
+}
+
+async function review(fixture: Scenario) {
+  return vi.waitFor(() => {
+    const plans = pending.listByConversation(fixture.conversationId)
+    expect(plans).toHaveLength(1)
+    return plans[0]
+  }, { timeout: 5000 })
+}
+
+function progress(prompt: string) {
+  const sections = [...prompt.matchAll(/<task_progress>([\s\S]*?)<\/task_progress>/g)]
+  expect(sections).toHaveLength(1)
+  return sections[0][1]
 }
 
 async function started(fixture: Scenario, ids: string[]) {
@@ -195,6 +217,82 @@ function terminal(fixture: Scenario, id: string) {
 }
 
 describe('AgentRunner DAG scheduling through real conversation services', () => {
+  it('keeps the trigger beyond recent history and only carries revisions from approved plans', async () => {
+    const initial = ['one', 'two', 'three']
+    const fixture = await scenario([
+      ...initial.map(id => ({ id })), { id: 'final', dependsOn: initial },
+      { id: 'skipped', dependsOn: ['final'], requiredCommands: [{ command: 'node absent.cjs' }] },
+    ], {}, { content: 'Preserve <source> & data.', manualReview: true })
+    expect(pending.revise((await review(fixture)).id, 'Keep <first>.')).toBe(true)
+    expect(pending.revise((await review(fixture)).id, 'Also keep <second>.')).toBe(true)
+    const approved = await review(fixture)
+    expect(adapter.planPrompts[2]).toMatch(/Keep &lt;first&gt;\.[\s\S]*Also keep &lt;second&gt;\./)
+    fixture.workers.get('final')!.reportStatus = 'blocked'
+    expect(pending.approve(approved.id).ok).toBe(true)
+    for (const id of initial) fixture.workers.get(id)!.finish.resolve()
+    await started(fixture, ['final'])
+    const final = fixture.workers.get('final')!
+    const child = final.input!.prompt
+    expect(fixture.events.filter(event => event.type === 'message.end').length).toBeGreaterThan(5)
+    expect(child).toContain('<original_request>Preserve &lt;source&gt; &amp; data.</original_request>')
+    final.finish.resolve()
+    const remediation = await review(fixture)
+    const replan = adapter.planPrompts[3]
+    expect(progress(replan)).toContain('<command cwd="." status="pending">node absent.cjs</command>')
+    expect(fixture.workers.get('skipped')!.input).toBeUndefined()
+    expect(pending.revise(remediation.id, 'Discard this draft.')).toBe(true)
+    expect(pending.reject((await review(fixture)).id)).toBe(true)
+    expect((await fixture.ended.promise).status).toBe('complete')
+    const [aggregate] = adapter.aggregatePrompts
+    for (const prompt of [child, replan, aggregate]) {
+      expect(prompt.match(/Preserve &lt;source&gt; &amp; data\./g)).toHaveLength(1)
+      expect(prompt).toMatch(/<approved_revisions>[\s\S]*Keep &lt;first&gt;\.[\s\S]*Also keep &lt;second&gt;\.[\s\S]*<\/approved_revisions>/)
+      expect(prompt).not.toContain('Discard this draft.')
+    }
+    expect(progress(aggregate)).toBe(progress(replan))
+  })
+
+  it('deduplicates a pinned trigger and retires old verification when a replanned task reuses its ID', async () => {
+    const fixture = await scenario([{ id: 'verify', requiredCommands: [{ command: 'node check.cjs' }] }],
+      { reportStatus: 'blocked' }, { content: 'Pinned constraint.', manualReview: true })
+    const first = await review(fixture)
+    const trigger = fixture.events.find(event => event.type === 'run.start')!.triggerMessageId
+    await conversations.togglePinnedMessage(fixture.conversationId, trigger)
+    expect(pending.approve(first.id).ok).toBe(true)
+    await started(fixture, ['verify'])
+    const worker = fixture.workers.get('verify')!
+    expect(worker.input!.prompt.match(/Pinned constraint\./g)).toHaveLength(1)
+    expect(worker.input!.prompt).toContain('<original_request>Pinned constraint.</original_request>')
+    writeFileSync(path.join(worker.input!.workspacePath, 'check.cjs'), 'process.exit(0)')
+    adapter.plans.set(first.agentId, [{ ...first.plan[0], task: 'Summarize revised observations.', requiredCommands: undefined }])
+    worker.finish.resolve()
+    const replacement = await review(fixture)
+    expect(progress(adapter.planPrompts[1])).toContain('status="succeeded">node check.cjs</command>')
+    worker.reportStatus = 'complete'
+    expect(pending.approve(replacement.id).ok).toBe(true)
+    expect((await fixture.ended.promise).status).toBe('complete')
+    expect(terminal(fixture, 'verify')).toMatchObject([{ status: 'failed' }, { status: 'complete' }])
+    expect(progress(adapter.aggregatePrompts[0])).not.toContain('node check.cjs')
+  }, 10000)
+
+  it('does not accept feedback when the planner returns text and the old plan is approved', async () => {
+    const fixture = await scenario([{ id: 'observer' }], {}, { manualReview: true })
+    const first = await review(fixture)
+    adapter.plans.delete(first.agentId)
+    expect(pending.revise(first.id, 'Unapplied request.')).toBe(true)
+    const unchanged = await review(fixture)
+    expect(unchanged.plan).toEqual(first.plan)
+    expect(pending.approve(unchanged.id).ok).toBe(true)
+    await started(fixture, ['observer'])
+    const worker = fixture.workers.get('observer')!
+    worker.finish.resolve()
+    expect((await fixture.ended.promise).status).toBe('complete')
+    for (const prompt of [worker.input!.prompt, adapter.aggregatePrompts[0]]) {
+      expect(prompt).not.toContain('Unapplied request.')
+      expect(prompt).not.toContain('<approved_revisions>')
+    }
+  })
+
   it.each([false, true])('gates two directories independently and resumes only after repair (%s)', async (repair) => {
     const fixture = await scenario([
       { id: 'verify', requiredCommands: [
@@ -219,6 +317,16 @@ describe('AgentRunner DAG scheduling through real conversation services', () => 
     if (repair) {
       expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'complete' })
       await started(fixture, ['publish'])
+      const retry = progress(worker.input!.prompt)
+      expect(retry).toContain('<criterion status="reported_pass">Fixture observation is reported</criterion>')
+      expect(retry).toContain('<command cwd="frontend" status="failed">node check.cjs</command>')
+      expect(retry).toContain('<command cwd="backend" status="succeeded">node check.cjs</command>')
+      for (const id of ['publish', 'waiting']) fixture.workers.get(id)!.finish.resolve()
+      expect((await fixture.ended.promise).status).toBe('complete')
+      const summary = progress(adapter.aggregatePrompts[0])
+      expect(summary).toContain('<command cwd="frontend" status="succeeded">node check.cjs</command>')
+      expect(summary).toContain('<command cwd="backend" status="succeeded">node check.cjs</command>')
+      expect(summary).not.toContain('status="failed"')
     } else {
       expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('frontend') })
       expect(terminal(fixture, 'publish')).toEqual([expect.objectContaining({ status: 'skipped' })])

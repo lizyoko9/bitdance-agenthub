@@ -5,6 +5,7 @@ import type { StreamEvent } from '@/shared/types'
 
 import { CustomAgentAdapter } from './custom-agent-adapter'
 import { DEFAULT_CUSTOM_MAX_TURNS, CustomAgentTerminationError, MAX_CUSTOM_REQUEST_TIMEOUT_MS } from './custom-agent-limits'
+import { createCustomContextBudget, estimateMessageTokens } from './custom-context-budget'
 import type { CustomRequestObservation } from './custom-request-policy'
 import type { AdapterInput } from './types'
 
@@ -683,6 +684,136 @@ describe('Custom adapter optional request policy', () => {
     expect(nativeResults.map((event) => event.result)).toEqual(values)
     expect(nativeResults.map((event) => event.isError)).toEqual([false, false, true, false, false])
     expect(events.at(-1)).toMatchObject({ type: 'run.usage', usage: { inputTokens: 30, outputTokens: 6 } })
+  })
+
+  describe('automatic file task progress', () => {
+    const fileTaskPlan: NonNullable<AdapterInput['fileTaskPlan']> = {
+      intent: 'create',
+      targets: [{ path: 'out.json', format: 'json' }],
+      requirements: [
+        { kind: 'value', path: 'out.json', field: 'count', value: 3, requirement: 'count must equal 3' },
+        { kind: 'unsupported', requirement: 'FREE_TEXT', reason: 'RAW_REASON' },
+      ],
+    }
+    const body = (index: number) => JSON.parse(String(fetchMock.mock.calls[index][1]?.body))
+    const progress = (index: number) => {
+      const messages = body(index).messages as RequestMessage[]
+      const notes = messages.filter(message => message.content?.startsWith('<file_task_progress>'))
+      expect(notes).toHaveLength(1)
+      expect(messages.at(-1)).toEqual(notes[0])
+      expect(notes[0].role).toBe('user')
+      const text = notes[0].content!
+      expect(text).toContain('await verification')
+      expect(text).not.toMatch(/FREE_TEXT|RAW_|PRIVATE|accepted|passed/)
+      return JSON.parse(text.split('\n')[2])
+    }
+
+    it('keeps observations when T02 drops a whole batch and snapshots exactly one replaceable note', async () => {
+      const first = response([chunk([{ delta: { tool_calls: [
+        { index: 0, id: 'write', type: 'function', function: { name: 'fs_write', arguments: '{"path":"out.json","content":"PRIVATE"}' } },
+        { index: 1, id: 'probe', type: 'function', function: { name: 'bash', arguments: '{"command":"PRIVATE"}' } },
+      ] }, finish_reason: 'tool_calls' }])])
+      fetchMock.mockResolvedValueOnce(first).mockResolvedValueOnce(toolResponse()).mockResolvedValueOnce(toolResponse())
+      tools.execute.mockResolvedValueOnce({ ok: true, value: { absolutePath: '/app/out.json', applied: 'auto' } })
+        .mockResolvedValueOnce({ ok: true, value: { exitCode: 0, output: 'PRIVATE' + 'a'.repeat(8000) } })
+        .mockResolvedValueOnce({ ok: true, isError: true, value: { exitCode: 23, output: 'PRIVATE' + 'b'.repeat(7000) } })
+        .mockResolvedValueOnce({ ok: false, error: 'PRIVATE error' })
+      const snapshots: string[] = []
+      const events = await consume(new CustomAgentAdapter({ contextBudgetEnabled: true }), input({
+        modelId: 'gpt-4', fileTaskPlan, toolNames: ['fs_write', 'bash'],
+        recordCustomProjection: projection => snapshots.push(JSON.stringify(projection.parameters)),
+      }))
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+      expect(snapshots.map(text => JSON.parse(text))).toEqual([0, 1, 2, 3].map(body))
+      expect(snapshots.slice(0, 2).join('')).not.toContain('file_task_progress')
+      expect(body(2).messages.map((message: RequestMessage) => message.role)).toEqual(['system', 'user', 'assistant', 'tool', 'user'])
+      expect(body(2).messages[1].content).toBe('Complete the task')
+      expect(progress(2)).toEqual({
+        intent: 'create', targets: [{ path: 'out.json', format: 'json', fsWriteObserved: true }],
+        pending: [{ kind: 'value', path: 'out.json', field: 'count', value: 3 }], unsupported: 1,
+        tools: { succeeded: 2, failed: 1 },
+      })
+      expect(progress(3).tools).toEqual({ succeeded: 2, failed: 2 })
+      expect(JSON.stringify(events)).not.toContain('file_task_progress')
+      expect(events.filter(e => e.type === 'tool.result')).toHaveLength(4)
+    })
+
+    it.each([false, true])('skips the note instead of displacing evidence, budget=%s', async contextBudgetEnabled => {
+      const run = async (length: number, withPlan: boolean) => {
+        fetchMock.mockResolvedValueOnce(toolResponse()).mockResolvedValueOnce(toolResponse())
+        tools.execute.mockResolvedValueOnce({ ok: true, value: { exitCode: 0 } })
+          .mockResolvedValueOnce({ ok: true, value: { exitCode: 0, output: 'x'.repeat(length) } })
+        await consume(new CustomAgentAdapter({ contextBudgetEnabled }), input({
+          modelId: 'gpt-4', toolNames: ['bash'], fileTaskPlan: withPlan ? fileTaskPlan : undefined,
+        }))
+        return body(fetchMock.mock.calls.length - 1)
+      }
+      const small = await run(0, false)
+      const budget = createCustomContextBudget('openai', 'gpt-4', small.tools)
+      const cost = small.messages.map(estimateMessageTokens).reduce((a: number, b: number) => a + b, budget.toolTokens)
+      const length = 4 * (budget.maxInputTokens - cost - 1)
+      const control = await run(length, false)
+      expect(control.messages.filter((message: RequestMessage) => message.role === 'tool')).toHaveLength(2)
+      expect(await run(length, true)).toEqual(control)
+    })
+
+    it('bounds the wire bytes, escapes tags, and keeps isolated writes scoped to this run', async () => {
+      const adapter = new CustomAgentAdapter()
+      const plan = { ...fileTaskPlan, requirements: Array.from({ length: 30 }, () => ({
+        kind: 'value' as const, path: 'out.json', field: 'note', value: '</file_task_progress>' + '测试'.repeat(50), requirement: 'RAW_',
+      })) }
+      for (const [index, absolutePath] of ['/workspace/out.json', '/other/out.json'].entries()) {
+        const executeIsolatedTool = vi.fn().mockResolvedValueOnce({ ok: true, value: { absolutePath, applied: 'auto' } })
+          .mockResolvedValueOnce({ ok: true, value: { exitCode: 0, timedOut: true, output: 'PRIVATE' } })
+        fetchMock.mockResolvedValueOnce(toolResponse('tool_calls', 'fs_write')).mockResolvedValueOnce(toolResponse())
+        await consume(adapter, input({ runId: 'isolated-' + index, executeIsolatedTool, workspacePath: '/workspace',
+          toolNames: ['fs_write', 'bash'], fileTaskPlan: plan }))
+        const last = fetchMock.mock.calls.length - 1
+        const message = body(last).messages.at(-1)
+        expect(Buffer.byteLength(JSON.stringify(message)) + 1).toBeLessThanOrEqual(2048)
+        expect(message.content.match(/<\/file_task_progress>/g)).toHaveLength(1)
+        const note = progress(last)
+        expect(note.pending.length).toBeGreaterThan(0)
+        expect(note.omitted).toBe(30 - note.pending.length)
+        expect(note.targets[0].fsWriteObserved).toBe(index === 0 ? true : undefined)
+        expect(note.tools).toEqual({ succeeded: 1, failed: 1 })
+      }
+    })
+
+    it('distinguishes denied calls from executed failures without revealing tool arguments', async () => {
+      fetchMock.mockResolvedValueOnce(toolResponse('tool_calls', 'PRIVATE'))
+        .mockResolvedValueOnce(toolResponse('tool_calls', 'PRIVATE'))
+      await consume(new CustomAgentAdapter(), input({ toolNames: ['bash'], fileTaskPlan }))
+      expect(progress(2).tools).toEqual({ succeeded: 0, failed: 0, denied: 2 })
+      expect(tools.execute).not.toHaveBeenCalled()
+    })
+
+    it('does not affect explicit evaluation requests or requests without an automatic plan', async () => {
+      for (const evaluation of [false, true]) {
+        fetchMock.mockResolvedValueOnce(toolResponse()).mockResolvedValueOnce(toolResponse())
+        await consume(new CustomAgentAdapter(evaluation ? createEvalRequestPolicy() : {}), input({
+          toolNames: ['bash'], fileTaskPlan: evaluation ? fileTaskPlan : undefined,
+        }))
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(6)
+      for (const [, options] of fetchMock.mock.calls) expect(String(options?.body)).not.toContain('file_task_progress')
+    })
+
+    it('keeps the correction turn restricted to the existing feedback', async () => {
+      fetchMock.mockResolvedValueOnce(toolResponse()).mockResolvedValueOnce(toolResponse()).mockResolvedValueOnce(done())
+      const stream = new CustomAgentAdapter({ contextBudgetEnabled: true }).stream(
+        input({ fileTaskPlan, toolNames: ['bash', 'fs_write'] }), new AbortController().signal,
+        async () => ({ feedback: 'Fix out.json only', allowWrite: async () => false }),
+      )
+      const events: StreamEvent[] = []
+      for await (const event of stream) events.push(event)
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+      expect(progress(2).targets).toEqual(fileTaskPlan.targets)
+      expect(JSON.stringify(body(3))).not.toContain('file_task_progress')
+      expect(body(3).messages.at(-1)).toEqual({ role: 'user', content: 'Fix out.json only' })
+      expect(body(3).tools).toMatchObject([{ function: { name: 'fs_write' } }])
+      expect(events.at(-1)).toMatchObject({ type: 'run.usage' })
+    })
   })
 
   it('rejects an oversized protected prefix before SDK fetch or request-budget admission', async () => {

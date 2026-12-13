@@ -7,10 +7,12 @@ import type {
   WritableArtifactType,
 } from '@/shared/types'
 
+import { escapeXml, xmlAttr } from './dispatch-task-context'
+
 /**
  * Orchestrator 派发计划的解析 + 校验 + 环检测。
  *
- * 从 agent-runner 抽出为纯模块（只 type-only 依赖，不牵入 DB / native），便于单测。
+ * 从 agent-runner 抽出为纯模块（不牵入 DB / native），便于单测。
  * agent-runner 反向 import `parseDispatchPlanToolArgs` / `validateDispatchPlan`；
  * 真正的执行调度（executeDag，有副作用）仍留在 agent-runner。
  */
@@ -723,18 +725,18 @@ export function buildReplanContext(
   const failed = views.filter((v) => v.status !== 'complete')
   const lines: string[] = ['<previous_round_results>']
   for (const v of done) {
-    lines.push(`  <task id="${v.taskId}" agent="${v.agentId}" status="complete" />`)
+    lines.push(`  <task id=${xmlAttr(v.taskId)} agent=${xmlAttr(v.agentId)} status="complete" />`)
   }
   for (const v of failed) {
-    const err = v.error ? ` error=${JSON.stringify(v.error)}` : ''
-    lines.push(`  <task id="${v.taskId}" agent="${v.agentId}" status="${v.status}"${err} />`)
+    const err = v.error ? ` error=${xmlAttr(v.error)}` : ''
+    lines.push(`  <task id=${xmlAttr(v.taskId)} agent=${xmlAttr(v.agentId)} status="${v.status}"${err} />`)
   }
   lines.push('</previous_round_results>')
   if (conflicts.length > 0) {
     lines.push('<file_conflicts>')
     for (const c of conflicts) {
       lines.push(
-        `  <conflict path=${JSON.stringify(c.path)} tasks=${JSON.stringify(c.taskIds.join(', '))} />`,
+        `  <conflict path=${xmlAttr(c.path)} tasks=${xmlAttr(c.taskIds.join(', '))} />`,
       )
     }
     lines.push('</file_conflicts>')
@@ -752,17 +754,16 @@ export function buildReplanContext(
  */
 export function buildReviseContext(currentPlan: DispatchPlanItem[], feedback: string): string {
   const lines: string[] = ['<current_plan>']
-  for (const t of currentPlan) {
-    const deps =
-      t.dependsOn && t.dependsOn.length > 0
-        ? ` dependsOn=${JSON.stringify(t.dependsOn.join(', '))}`
-        : ''
-    lines.push(`  <task id="${t.id}" agent="${t.agentId}"${deps}>${t.task}</task>`)
+  for (const { id, agentId, task, dependsOn, ...contract } of currentPlan) {
+    const deps = dependsOn?.length ? ` dependsOn=${xmlAttr(dependsOn.join(', '))}` : ''
+    const details = Object.keys(contract).length
+      ? `<contract>${escapeXml(JSON.stringify(contract))}</contract>` : ''
+    lines.push(`  <task id=${xmlAttr(id)} agent=${xmlAttr(agentId)}${deps}>${escapeXml(task)}${details}</task>`)
   }
   lines.push('</current_plan>')
   lines.push(
     '<user_revision_request>',
-    feedback,
+    escapeXml(feedback),
     '</user_revision_request>',
     '',
     '用户对上面这份待执行计划提出了修改意见。请据此调整，重新调用 plan_tasks 输出**完整的新计划**：保留未被要求改动的任务，只改动用户要求的部分（依赖、执行者、任务描述、拆分等）。',

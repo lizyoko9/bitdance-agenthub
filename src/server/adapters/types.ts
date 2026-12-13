@@ -1,5 +1,6 @@
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 
+import type { FileDeliveryPlan } from '@/server/file-delivery-plan'
 import type { ExecuteIsolatedTool } from '@/server/isolated-workspace-types'
 import type { AdapterName, ModelProvider, StreamEvent } from '@/shared/types'
 
@@ -50,6 +51,9 @@ export interface AdapterInput {
 
   /** Trusted callback installed only for an isolated Custom run. */
   executeIsolatedTool?: ExecuteIsolatedTool
+
+  /** Only the Runner's automatic single-agent delivery plan can enable progress notes. */
+  fileTaskPlan?: FileDeliveryPlan
 
   /** 触发消息的附件（图片 / 文件），adapter 决定是否注入到 LLM content */
   attachments?: AdapterAttachment[]

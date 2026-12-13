@@ -18,10 +18,11 @@ import {
   type CustomAgentAdapterOptions, type CustomRequestStatus,
 } from './custom-request-policy'
 import {
-  buildArchivedBashContextResult, createCustomContextBudget, resolveCustomContextBudgetEnabled, trimCustomRunContext,
+  buildArchivedBashContextResult, createCustomContextBudget, estimateMessageTokens, resolveCustomContextBudgetEnabled, trimCustomRunContext,
   type CustomContextArchiveResult, type CustomContextExchange,
 } from './custom-context-budget'
 import { projectCustomToolResult, type PreparedCustomProjection } from './custom-context-projection'
+import { CustomFileTaskProgress } from './custom-file-task-progress'
 import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './types'
 
 /**
@@ -145,9 +146,15 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       ...(input.history ?? []),
       { role: 'user', content: userContent },
     ]
-    const budget = this.contextBudgetEnabled
+    const progress = input.fileTaskPlan && !this.options.requestPolicy && textOnlyLimit === undefined
+      ? new CustomFileTaskProgress(input.fileTaskPlan, input.workspacePath, !!isolatedTools)
+      : undefined
+    const limits = this.contextBudgetEnabled || progress
       ? createCustomContextBudget(modelProvider, modelId, apiTools, this.options.requestSettings?.max_completion_tokens ?? undefined)
       : undefined
+    const budget = this.contextBudgetEnabled ? limits : undefined
+    let estimatedTokens = limits?.toolTokens ?? 0
+    let countedMessages = 0
     const fixedMessageCount = messages.length
     const exchanges: CustomContextExchange[] = []
     const recordProjection = input.executeIsolatedTool ? undefined : input.recordCustomProjection
@@ -178,7 +185,8 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       turn++
       if (budget) {
         const previousExchanges = recordProjection ? exchanges.slice() : []
-        const { fits, omittedExchanges: omittedCount } = trimCustomRunContext(messages, fixedMessageCount, exchanges, budget)
+        const { fits, omittedExchanges: omittedCount, estimatedInputTokens } = trimCustomRunContext(messages, fixedMessageCount, exchanges, budget)
+        estimatedTokens = estimatedInputTokens
         if (omittedCount && recordProjection) {
           const retained = new Set(exchanges)
           for (const exchange of previousExchanges) {
@@ -227,12 +235,24 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           }, signal)
         : undefined
       const client = defaultClient ?? buildClient(modelProvider, apiKey, input.apiBaseUrl, this.options, request?.fetch)
+      // Only completed tool batches advance this loop outside the separate correction turn.
+      let prepared = parameters
+      if (progress && limits && turn > 2 && !correction) {
+        // Without T02 the history is append-only. Count each retained message just once.
+        if (!budget) {
+          while (countedMessages < messages.length) estimatedTokens += estimateMessageTokens(messages[countedMessages++])
+        }
+        const note = progress.message()
+        if (note && estimatedTokens + estimateMessageTokens(note) <= limits.maxInputTokens) {
+          prepared = { ...parameters, messages: [...messages, note] }
+        }
+      }
       let stream: Awaited<ReturnType<typeof client.chat.completions.create>>
       try {
         if (recordProjection) {
-          reportCustomProjection(recordProjection, 'prepared', turn, parameters, fixedMessageCount, exchanges, omittedExchanges)
+          reportCustomProjection(recordProjection, 'prepared', turn, prepared, fixedMessageCount, exchanges, omittedExchanges)
         }
-        stream = await client.chat.completions.create(parameters, { signal, ...(correction ? { maxRetries: 0 } : {}) })
+        stream = await client.chat.completions.create(prepared, { signal, ...(correction ? { maxRetries: 0 } : {}) })
       } catch (err) {
         request?.finish(signal.aborted ? 'aborted' : 'failed')
         yield baseEvent(input, { type: 'message.end', messageId })
@@ -412,6 +432,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       const archiveResults: CustomContextArchiveResult[] = []
       const denyTool = (tc: AccumulatingToolCall, error: string) => {
         const denial = { kind: 'policy_denied', error, toolName: tc.name }
+        if (!correction) progress?.recordDenial()
         messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(denial) })
         exchangeHadError = true
         return baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
@@ -484,6 +505,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           : await toolRegistry.execute(tc.name, args, ctx)
         const value = result.ok ? result.value : { error: result.error }
         const isError = !result.ok || result.isError === true
+        if (!correction) progress?.observe(tc.name, result)
         exchangeHadError ||= isError
 
         yield baseEvent(input, {

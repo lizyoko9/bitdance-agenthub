@@ -64,6 +64,7 @@ import {
   type ReplanTaskView,
 } from './dispatch-plan'
 import { runDispatchDag } from './dispatch-dag-scheduler'
+import { DispatchRevisions, escapeXml, renderTaskProgress, xmlAttr, type CommandCheck } from './dispatch-task-context'
 import { detectOverlapConflicts, type TaskExecutionWrites } from './dispatch-overlap-conflicts'
 import { evidenceGatesEnabled } from './eval-flags'
 import { eventBus } from './event-bus'
@@ -157,6 +158,7 @@ interface PreparedFileDelivery {
 interface DispatchTaskResult {
   runId: string | null
   runIds?: string[]
+  commandChecks?: CommandCheck[]
   status: DispatchTaskEndStatus
   error?: string
   artifactIds: string[]
@@ -490,7 +492,7 @@ async function executeRun(
       } : undefined
     const result = agent.isOrchestrator
       ? await executeOrchestratorRun(runId, signal, args, agent, workspace, prompt, attachments)
-      : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments, captureDeliveryWrites, prepareCorrection)
+      : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments, captureDeliveryWrites, prepareCorrection, filePlan)
     if (signal.aborted) {
       return await finalize(runId, args, 'aborted', result)
     }
@@ -646,6 +648,7 @@ async function executeIsolatedRun(
     const input = await buildAdapterInput(
       args, agent, runId, prompt, workspace, toolNames, undefined, [],
     )
+    if (plan) input.fileTaskPlan = plan
     input.executeIsolatedTool = (name, toolArgs, toolSignal) => worker.execute(name, toolArgs, toolSignal)
     if (plan && toolNames.length === 1 && toolNames[0] === 'bash' && adapter instanceof CustomAgentAdapter) {
       correction = new IsolatedDeliveryCorrection(source, plan, sealDraft, taskSignal)
@@ -822,6 +825,7 @@ async function executeSimpleRun(
   attachments: AdapterAttachment[],
   captureDeliveryWrites?: (evidence: RunToolEvidence) => void,
   prepareCorrection?: PrepareDeliveryCorrection,
+  filePlan?: FileDeliveryPlan,
 ): Promise<RunExecutionResult> {
   const baseToolNames = args.overrideToolNames ?? agent.toolNames
   const toolNames = args.requireTaskReport
@@ -832,6 +836,7 @@ async function executeSimpleRun(
   const input = await buildAdapterInput(
     args, agent, runId, prompt, workspace, toolNames, args.overrideSystemPrompt, attachments,
   )
+  if (filePlan) input.fileTaskPlan = filePlan
   const stream = adapter instanceof CustomAgentAdapter && prepareCorrection
     ? adapter.stream(input, signal, prepareCorrection)
     : adapter.stream(input, signal)
@@ -882,6 +887,7 @@ async function executeOrchestratorRun(
   // ─── Stage 1+2: PLAN → EXECUTE，失败/冲突时动态重规划补救（最多 MAX_DISPATCH_ROUNDS 轮）──
   const mergedResults = new Map<string, DispatchTaskResult>()
   const planItemsById = new Map<string, DispatchPlanItem>()
+  const revisions = new DispatchRevisions()
   let lastConflicts: FileWriteConflict[] = []
 
   for (let round = 1; round <= MAX_DISPATCH_ROUNDS; round++) {
@@ -891,7 +897,11 @@ async function executeOrchestratorRun(
     const replanContext =
       round === 1
         ? null
-        : buildReplanContext(toReplanViews(planItemsById, mergedResults), toReplanConflicts(lastConflicts))
+        : [
+            buildReplanContext(toReplanViews(planItemsById, mergedResults), toReplanConflicts(lastConflicts)),
+            revisions.render('approved'),
+            renderTaskProgress([...planItemsById.values()], mergedResults, evidenceGatesEnabled()),
+          ].filter(Boolean).join('\n')
 
     const { plan: initialPlan, planRun } = await runPlanStage(
       args,
@@ -924,6 +934,7 @@ async function executeOrchestratorRun(
 
     // ─── REVIEW (gate) ─── 审批：批准 / 拒绝 / 自然语言修改。修改 → Orchestrator 重排后再次入 gate。
     let plan = initialPlan
+    const draft = new DispatchRevisions()
     let approvedPlan: DispatchPlanItem[] | null = null
     let reviewing = true
     while (reviewing) {
@@ -939,6 +950,7 @@ async function executeOrchestratorRun(
       })
       if (outcome.kind === 'approve') {
         approvedPlan = outcome.plan
+        revisions.accept(draft)
         reviewing = false
       } else if (outcome.kind === 'reject') {
         reviewing = false
@@ -953,13 +965,16 @@ async function executeOrchestratorRun(
           otherAgents,
           [],
           signal,
-          buildReviseContext(plan, outcome.feedback),
+          [replanContext, draft.render('draft'), buildReviseContext(plan, outcome.feedback)].filter(Boolean).join('\n'),
           [...planItemsById.values()],
         )
         allArtifactIds.push(...revised.planRun.artifactIds)
         allOutputMessageIds.push(...revised.planRun.outputMessageIds)
         Object.assign(allOutputArtifacts, revised.planRun.outputArtifacts)
-        if (revised.plan) plan = revised.plan
+        if (revised.plan) {
+          draft.add(outcome.feedback)
+          plan = revised.plan
+        }
       }
     }
     if (!approvedPlan) {
@@ -991,6 +1006,8 @@ async function executeOrchestratorRun(
       triggerMessageId: args.triggerMessageId,
       workspace,
       signal,
+      requestText: userPrompt,
+      approvedRevisions: revisions.render('approved'),
       seedResults: mergedResults,
       externalPlanItems: [...planItemsById.values()],
     })
@@ -1022,6 +1039,7 @@ async function executeOrchestratorRun(
     mergedResults,
     lastConflicts,
     workspace,
+    revisions.render('approved'),
   )
   // Aggregate 阶段不再带 plan_tasks / ask_user，避免重复拆解或在最终总结前再次打断用户。
   const aggregateToolNames = agent.toolNames.filter(
@@ -1080,7 +1098,7 @@ async function runPlanStage(
   )
   // 补救轮：把上一轮结果摘要拼到 prompt 前，原始请求仍保留供 Orchestrator 参考
   const effectivePrompt = replanContext
-    ? `${replanContext}\n\n<original_request>\n${userPrompt}\n</original_request>`
+    ? `${replanContext}\n\n<original_request>\n${escapeXml(userPrompt)}\n</original_request>`
     : userPrompt
 
   const planRef: { value: DispatchPlanItem[] | null } = { value: null }
@@ -1194,6 +1212,8 @@ async function waitForDispatchPlanReview(args: {
 }
 
 interface DagContext {
+  requestText: string
+  approvedRevisions: string
   parentRunId: string
   conversationId: string
   triggerMessageId: string
@@ -1337,10 +1357,9 @@ async function runChildTask(
     const basePrompt = await buildSubAgentPrompt(
       task,
       upstream,
-      ctx.conversationId,
+      ctx,
       plan,
       resolvedInputs,
-      ctx.workspace,
     )
 
     let continuationContext: string | null = null
@@ -1528,12 +1547,14 @@ async function runChildTaskAttempt(
   })
 
   const raw = await promise
+  // 按当前批准计划的下标记录。准备失败或验证未运行时保留 pending，不读上轮成功记录。
+  const commandChecks: CommandCheck[] = (task.requiredCommands ?? []).map(() => 'pending')
   const verificationResults =
     raw.status === 'aborted' || !evidenceGatesEnabled()
       ? []
-      : await runRequiredCommands(task, childRunId, ctx)
+      : await runRequiredCommands(task, childRunId, ctx, commandChecks)
   const evidence = getRunToolEvidence(childRunId)
-  return { rawResult: raw, evidence, verificationResults }
+  return { rawResult: { ...raw, commandChecks }, evidence, verificationResults }
 }
 
 function evaluateChildTaskResult(
@@ -1608,6 +1629,7 @@ async function runRequiredCommands(
   task: DispatchPlanItem,
   runId: string,
   ctx: DagContext,
+  checks: CommandCheck[],
 ): Promise<VerificationCommandResult[]> {
   if (!task.requiredCommands || task.requiredCommands.length === 0) return []
 
@@ -1627,7 +1649,7 @@ async function runRequiredCommands(
   }
 
   const results: VerificationCommandResult[] = []
-  for (const required of task.requiredCommands) {
+  for (const [index, required] of task.requiredCommands.entries()) {
     let expanded: ReturnType<typeof expandRequiredCommand>
     let prepare: { command: string; cwd?: string } | null
     try {
@@ -1684,6 +1706,7 @@ async function runRequiredCommands(
       }
     }
 
+    checks[index] = failed ? 'failed' : 'succeeded'
     // Bash 已记录每个子命令的实际目录，整条计划命令在切换目录前的起点对账。
     recordRunCommand(runId, {
       command: required.command,
@@ -1759,7 +1782,7 @@ function buildContinuationPrompt(
     basePrompt,
     '',
     '<continuation>',
-    `You are continuing the same dispatched task "${task.id}". This is attempt ${attempt}/${MAX_CHILD_TASK_ATTEMPTS}.`,
+    `You are continuing the same dispatched task ${xmlAttr(task.id)}. This is attempt ${attempt}/${MAX_CHILD_TASK_ATTEMPTS}.`,
     'Do not restart from scratch if useful files already exist. Inspect the workspace, fix the missing or failing parts, run the relevant verification, and then call report_task_result.',
     continuationContext,
     '</continuation>',
@@ -1774,6 +1797,7 @@ function buildTaskContinuationContext(
 ): string {
   const lines = [
     '<previous_attempt>',
+    renderTaskProgress([task], new Map([[task.id, evaluation.result]]), evidenceGatesEnabled()),
     `  <attempt>${attempt}/${maxAttempts}</attempt>`,
     `  <status>${evaluation.result.status}</status>`,
   ]
@@ -1794,7 +1818,7 @@ function buildTaskContinuationContext(
     lines.push('  <verification_results>')
     for (const result of evaluation.verificationResults) {
       lines.push(
-        `    <command text=${JSON.stringify(result.command)} ok="${result.ok}" exitCode="${result.exitCode ?? ''}" timedOut="${result.timedOut}"${result.prepare ? ' prepare="true"' : ''}>`,
+        `    <command text=${xmlAttr(result.command)} ok="${result.ok}" exitCode="${result.exitCode ?? ''}" timedOut="${result.timedOut}"${result.prepare ? ' prepare="true"' : ''}>`,
       )
       if (result.cwd) lines.push(`      <cwd>${escapeXml(result.cwd)}</cwd>`)
       if (result.error) lines.push(`      <error>${escapeXml(result.error)}</error>`)
@@ -3098,11 +3122,11 @@ function buildOrchestratorAggregatePrompt(baseSystemPrompt: string): string {
 async function buildSubAgentPrompt(
   task: DispatchPlanItem,
   upstream: Map<string, DispatchTaskResult>,
-  conversationId: string,
+  ctx: DagContext,
   plan: DispatchPlanItem[],
   resolvedInputs: ResolvedTaskInput[],
-  workspace: WorkspaceRow,
 ): Promise<string> {
+  const { conversationId, workspace, triggerMessageId } = ctx
   // 收集已完成上游任务的 artifact 列表，作为隐式上下文。
   // 使用传递依赖闭包，避免 Review 只看到直接上游实现而看不到 PRD / UI 设计。
   const upstreamArtifactIds = new Set<string>()
@@ -3177,13 +3201,14 @@ async function buildSubAgentPrompt(
       m.role === 'user' ? 'user' : (m.agentId && agentNameById.get(m.agentId)) || m.role
     const text = extractTextFromParts(m.parts).trim()
     if (!text) return ''
-    return `    <message from=${JSON.stringify(from)}>${escapeXml(text)}</message>`
+    return `    <message from=${xmlAttr(from)}>${escapeXml(text)}</message>`
   }
 
-  const recentXml = recent.map(renderMessage).filter(Boolean).join('\n')
-  const pinnedXml = pinned.map(renderMessage).filter(Boolean).join('\n')
+  // 本轮触发文本单独保留一次，即使它已离开最近消息窗口。
+  const recentXml = recent.filter(m => m.id !== triggerMessageId).map(renderMessage).filter(Boolean).join('\n')
+  const pinnedXml = pinned.filter(m => m.id !== triggerMessageId).map(renderMessage).filter(Boolean).join('\n')
   const summaryXml = latestSummary
-    ? renderConversationSummaryBlock(latestSummary)
+    ? renderConversationSummaryBlock({ ...latestSummary, summary: escapeXml(latestSummary.summary) })
         .split('\n')
         .map((line) => `  ${line}`)
         .join('\n')
@@ -3195,6 +3220,9 @@ async function buildSubAgentPrompt(
 
   return [
     '<context>',
+    `  <original_request>${escapeXml(ctx.requestText)}</original_request>`,
+    ctx.approvedRevisions,
+    '  Use this request and its revisions as context. Work only on your assigned task within existing permissions.',
     summaryXml,
     recentXml && `  <recent_conversation>\n${recentXml}\n  </recent_conversation>`,
     pinnedXml && `  <pinned_messages>\n${pinnedXml}\n  </pinned_messages>`,
@@ -3209,7 +3237,7 @@ async function buildSubAgentPrompt(
     '</context>',
     '',
     '<your_task>',
-    task.task,
+    escapeXml(task.task),
     '</your_task>',
     '',
     'Before working, read every required input artifact with read_artifact(artifactId).',
@@ -3302,15 +3330,7 @@ function renderTaskEvidenceContractXml(task: DispatchPlanItem): string {
 }
 
 function renderArtifactSummaryXml(artifact: ArtifactRow): string {
-  return `  <artifact id="${artifact.id}" type="${artifact.type}" title=${JSON.stringify(artifact.title)} />`
-}
-
-function xmlAttr(s: string): string {
-  return `"${escapeXml(s).replace(/"/g, '&quot;')}"`
-}
-
-function escapeXml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return `  <artifact id="${artifact.id}" type="${artifact.type}" title=${xmlAttr(artifact.title)} />`
 }
 
 async function buildAggregatePrompt(
@@ -3319,6 +3339,7 @@ async function buildAggregatePrompt(
   taskResults: Map<string, DispatchTaskResult>,
   conflicts: FileWriteConflict[],
   workspace: WorkspaceRow,
+  approvedRevisions: string,
 ): Promise<string> {
   const allArtifactIds = [...taskResults.values()].flatMap((r) => r.artifactIds)
   const artifacts =
@@ -3341,21 +3362,23 @@ async function buildAggregatePrompt(
         .filter(Boolean)
         .map((a) => {
           const outputKey = outputKeyByArtifactId.get(a!.id)
-          const outputAttr = outputKey ? ` outputKey=${JSON.stringify(outputKey)}` : ''
-          return `    <artifact id="${a!.id}" type="${a!.type}"${outputAttr} title=${JSON.stringify(a!.title)} />`
+          const outputAttr = outputKey ? ` outputKey=${xmlAttr(outputKey)}` : ''
+          return `    <artifact id="${a!.id}" type="${a!.type}"${outputAttr} title=${xmlAttr(a!.title)} />`
         })
         .join('\n')
       const report = r.taskReport ? renderTaskResultReportXml(r.taskReport) : ''
       const innerContent = [report, arts].filter(Boolean).join('\n')
       const inner = innerContent ? `\n${innerContent}\n  ` : ''
-      const errAttr = r.error ? ` error=${JSON.stringify(r.error)}` : ''
-      return `  <result task="${t.id}" agent="${t.agentId}" status="${r.status}"${errAttr}>${inner}</result>`
+      const errAttr = r.error ? ` error=${xmlAttr(r.error)}` : ''
+      return `  <result task=${xmlAttr(t.id)} agent=${xmlAttr(t.agentId)} status="${r.status}"${errAttr}>${inner}</result>`
     })
     .filter(Boolean)
     .join('\n')
 
   const lines = [
-    `<user_request>${originalUserPrompt}</user_request>`,
+    `<user_request>${escapeXml(originalUserPrompt)}</user_request>`,
+    approvedRevisions,
+    renderTaskProgress(plan, taskResults, evidenceGatesEnabled()),
     '<task_results>',
     resultsXml,
     '</task_results>',
@@ -3370,7 +3393,7 @@ async function buildAggregatePrompt(
       '  <!-- 多个并行子任务写了同一文件，后写已覆盖先写。请在总结里明确告知用户：哪个文件、涉及哪些任务、当前保留的是最后写入的版本，并建议如何处理（例如改为串行重做或人工合并）。 -->',
       ...conflicts.map((c) => {
         const tasks = c.contributors.map((w) => `${w.taskId}(${w.agentId})`).join(', ')
-        return `  <conflict path=${JSON.stringify(toRel(c.path))} tasks=${JSON.stringify(tasks)} />`
+        return `  <conflict path=${xmlAttr(toRel(c.path))} tasks=${xmlAttr(tasks)} />`
       }),
       '</file_conflicts>',
     )

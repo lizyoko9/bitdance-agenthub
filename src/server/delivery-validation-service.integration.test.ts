@@ -306,6 +306,37 @@ describe('reusable delivery validation through the conversation API', () => {
 })
 
 describe('Hub automatic delivery acceptance', () => {
+  it('keeps a real write pending until validation, records only the actual request and isolates correction', async () => {
+    vi.stubEnv('AGENTHUB_CUSTOM_CONTEXT_BUDGET', 'on')
+    vi.stubEnv('AGENTHUB_CUSTOM_CONTEXT_TRACE', 'on')
+    const { conversationId } = await setup()
+    client.db.update(client.schema.conversations).set({ fsWriteApprovalMode: 'auto' })
+      .where(eq(client.schema.conversations.id, conversationId)).run()
+    fetchMock.mockResolvedValueOnce(reportWrite('{}'))
+      .mockResolvedValueOnce(reportWrite('{"week":"2026-W47"}'))
+      .mockResolvedValueOnce(responseWithCandidate('Report written.'))
+      .mockResolvedValueOnce(reportWrite('{"week":"2026-W48"}'))
+    const content = '请生成 report.json，week 必须等于 "2026-W48"。'
+    const runId = await sendFormal(conversationId, undefined, content)
+    expect((await terminalRun(runId)).status).toBe('complete')
+    const bodies = fetchMock.mock.calls.map(([, init]) => String(init?.body))
+    expect(bodies.map(body => body.includes('<file_task_progress>'))).toEqual([false, false, true, false])
+    const request = JSON.parse(bodies[2])
+    const note = request.messages.at(-1).content
+    expect(note).toContain('report.json')
+    expect(note).toContain('"fsWriteObserved":true')
+    expect(note).toContain('2026-W48')
+    expect(note).not.toContain('2026-W47')
+    expect(JSON.parse(bodies[3]).messages.at(-1).content).toContain('交付检查发现')
+    const { readCustomContextProjections } = await import('./custom-context-projection-service')
+    const [snapshot] = readCustomContextProjections(conversationId, runId, 3)!
+    expect(JSON.parse(snapshot.requestJson!)).toEqual(request)
+    expect(fileDeliveryChecks(runId)).toMatchObject([{ path: 'report.json', status: 'pass' }])
+    const messages = client.db.select().from(client.schema.messages)
+      .where(eq(client.schema.messages.conversationId, conversationId)).all()
+    expect(JSON.stringify(messages)).not.toContain('<file_task_progress>')
+  })
+
   it.each([
     { name: 'leaves a stale report untouched', next: undefined, status: 'fail', change: 'unchanged', contentStatus: 'fail' },
     { name: 'writes a valid JSON file with the wrong week', next: '2026-W49', status: 'fail', change: 'changed', contentStatus: 'fail' },

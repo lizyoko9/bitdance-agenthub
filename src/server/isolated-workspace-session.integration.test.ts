@@ -191,6 +191,13 @@ describe.skipIf(!image)('isolated workspace through the conversation and review 
         messages: { role: string; tool_call_id?: string; content: string }[]
       }
       const read = next.messages.find(message => message.role === 'tool' && message.tool_call_id === results[1].callId)
+      const progress = next.messages.at(-1)!.content
+      expect(progress).toContain('<file_task_progress>')
+      expect(progress).toContain('shared.txt')
+      expect(progress).not.toContain('from bash')
+      expect(progress).not.toContain('fsWriteObserved')
+      expect(progress).not.toContain(source)
+      expect(JSON.stringify(events)).not.toContain('<file_task_progress>')
       const projected = JSON.parse(read!.content)
       expect(projected).not.toHaveProperty('output')
       expect({ ...projected, output: projected.stdout }).toEqual(results[1].result)
