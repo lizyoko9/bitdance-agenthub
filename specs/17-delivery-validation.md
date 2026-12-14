@@ -30,6 +30,37 @@ Hub 使用现有纯函数语法执行辅助检查。空集合上的逐项断言�
 
 `file_delivery_checks` 消息可选的 `advisory` 记录来源类型、相对路径与 SHA-256、可用的子 Run 与模型标识、各规则的来源行、标题、定位和状态。界面据此分别计数通过、失败与未验证，基础检查单列。规则仅供本轮诊断，不创建正式版本，不改变补写权限，不授予正式验收资格。只有原本就符合补写条件的任务可触发已有修复，新增来源句式只用于检查。
 
+### 来源事实与集合核对
+
+校验子 Agent 在同一次响应的内部 JSON 中先提取事实 `facts`、约束 `constraints` 和交付目标 `deliverables`，再生成 `rules`。提取结果仅供本次辅助检查使用，不给交付文件增加字段，也不进入长期记忆或正式规则库。只含 `rules` 的旧响应仍可使用。
+
+例如用户请 Agent 根据说明生成 `data.json`。来源第 1 行为「2 records: api offset 3. cdn offset 0.」，第 2 行为「data.json services contain name, offset. Each name must be unique.」。Hub 预先把 `file1` 绑定到 `data.json`。校验子 Agent 可以返回如下内容。
+
+```json
+{
+  "facts": [
+    {"id":"f1","requirementId":"line1","quote":"api offset 3.","values":{"name":"api","offset":3}},
+    {"id":"f2","requirementId":"line1","quote":"cdn offset 0.","values":{"name":"cdn","offset":0}}
+  ],
+  "constraints": [
+    {"id":"c1","requirementId":"line2","quote":"data.json services contain name, offset. Each name must be unique."}
+  ],
+  "deliverables": [{"input":"file1","requirementId":"line2"}],
+  "rules": [
+    {"id":"r1","title":"服务名唯一","kind":"unique_by","requirementId":"line2","constraintId":"c1","input":"file1","collection":"services","key":"name"},
+    {"id":"r2","title":"服务偏移量","kind":"match_facts","requirementId":"line2","constraintId":"c1","input":"file1","collection":"services","key":"name","factIds":["f1","f2"]}
+  ]
+}
+```
+
+Hub 对照原行逐字定位记录，检查键、字段映射和标量值，拒绝从不同记录拼接事实。未能核实或没有使用的提取项标为未验证。来源没有明确总数时，已知记录的矛盾仍可报错，不能据此断言覆盖了整个集合。匹配器支持明确的键值记录、字段名及括号内别名，复杂叙述可能无法识别。
+
+- `unique_by` 要求特定键在顶层 JSON 数组内唯一。键可为非空字符串或安全整数。
+- `match_facts` 按键匹配来源中的记录，忽略行顺序，数值与字符串分开比较。
+- `match_collection` 通过 `otherInput` 引用另一份目标。双 JSON 用 `otherCollection` 选择第二个数组并按同名键比较 `value` 字段。Markdown 用 `heading` 指定明确要求的小节，支持键值行、列表与表格。只有原文明确要求时才核对 `signed` 符号或按 `nonzero` 忽略零项。章节重复、数值含义不明或只有叙述性文字时保留未验证。
+
+每份响应最多 32 条事实、32 条约束、8 个受控目标、32 条新旧规则。草案仍受 64 KiB 及结构限制，检查共用 10,000 步执行额度。仅允许读取现有快照，不接受模型提供的新路径、代码或正则。
+
 ## 正式交付规则
 
 交付规则通过会话的交付校验接口创建和管理。规则绑定用户原文、本会话中的 Custom Agent 和工作区相对路径，例如 `output/report.json`。一条规则可引用同一消息里的多个原文片段。
