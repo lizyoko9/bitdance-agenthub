@@ -164,6 +164,26 @@ it('uses the DeepSeek output limit and disabled thinking only for the advisory r
   expect(requests[3].tools).toBeUndefined()
 })
 
+it('persists failures alongside rejected suggestions without a retry or a new write', async () => {
+  const { receipt, children, target, output } = await deliver({
+    provider: 'deepseek', records: [{ ...row, delta: 2 }],
+    onGenerate: () => completion(JSON.stringify({ rules: [
+      rules[0], { id: 'invalid', requirementId: 'line2', kind: 'unknown' }, { ...rules[1], input: 'file1' },
+    ] })),
+  })
+  expect(fetchMock).toHaveBeenCalledTimes(4)
+  expect(readFileSync(target, 'utf8')).toBe(output)
+  expect(receipt.checks[0].status).toBe('pass')
+  expect(receipt.advisory).toMatchObject({
+    status: 'fail', generatorRunId: children[0].id,
+    checks: [
+      { ruleId: 'size', status: 'pass' },
+      { ruleId: 'invalid', status: 'unverified', line: 2 },
+      { ruleId: 'balance', status: 'fail', line: 2 },
+    ],
+  })
+})
+
 it('also recognizes a source explicitly designated in the configured Agent instructions', async () => {
   const { conversationId, receipt } = await deliver({ origin: 'agent' })
   expect(receipt.advisory).toMatchObject({ origin: 'agent', sourcePath: 'source.md', status: 'pass' })

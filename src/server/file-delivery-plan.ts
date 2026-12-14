@@ -183,6 +183,27 @@ function checkNamedRequirement(
   }
 }
 
+/** A source heading is actionable only when the cited clause assigns it to this deliverable. */
+export function supportsDeliveryHeading(
+  quote: string, targets: readonly FileDeliveryTarget[], path: string, heading: string, level?: number,
+): boolean {
+  const markdown = targets.filter(target => target.format === 'markdown')
+  for (const sentence of quote.split(/[。；;！？!?]|\.(?=\s|$)/u)) {
+    let clause = sentence.trim().replace(/^[-*+]\s+/u, '')
+    const named = readTarget(clause)
+    if (named ? named.target.path !== path : markdown.length !== 1) continue
+    if (named) clause = named.rest.replace(/^\s*(?:[:：]|中(?:的)?|里(?:的)?|的)?\s*/u, '')
+    if (clause.length > MAX_QUOTE_LENGTH) continue
+    const explicit = checkNamedRequirement(clause, { path, format: 'markdown' }, clause)
+    if (explicit?.kind === 'heading' && explicit.heading === heading && explicit.level === level) return true
+    if (level !== undefined) continue
+    const section = /^(?:必须|应当|应|须|请)?在\s*(.+?)\s*(?:小节|章节)(?:中|下)?\s*(?:列出|列明|写明|记录|说明|包含|展示|汇总|给出)/u.exec(clause)
+      ?? /^(?:must|should)\s+(?:include|contain|have)\s+(?:the\s+|a\s+)?(.+?)\s+(?:section|heading)$/iu.exec(clause)
+    if (section && unquote(section[1]) === heading) return true
+  }
+  return false
+}
+
 function readRequirements(text: string, targets: readonly FileDeliveryTarget[], subject?: string): FileDeliveryRequirement[] {
   const clauses = splitClauses(text)
   const requirements: FileDeliveryRequirement[] = []

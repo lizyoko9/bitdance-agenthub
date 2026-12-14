@@ -144,13 +144,17 @@ function assertBoundedDraft(value: unknown) {
   visit(value, 0)
 }
 
-export function parseDeliveryDraft(raw: unknown, context: DeliveryValidationContext): DeliveryDraft {
+function readBoundedDraft(raw: unknown): unknown {
   if (typeof raw === 'string') {
     if (Buffer.byteLength(raw) > MAX_DRAFT_BYTES) throw new Error('Validation draft exceeds its size bound')
     try { raw = parseJson(raw) } catch { throw new Error('Validation draft must be one valid JSON object with unique keys') }
   }
   assertBoundedDraft(raw)
-  const parsed = draftSchema.safeParse(raw)
+  return raw
+}
+
+export function parseDeliveryDraft(raw: unknown, context: DeliveryValidationContext): DeliveryDraft {
+  const parsed = draftSchema.safeParse(readBoundedDraft(raw))
   if (!parsed.success) throw new Error(`Invalid validation draft at ${parsed.error.issues[0]?.path.join('.') || 'root'}`)
 
   const inputs = new Map(context.inputs.map(input => [input.alias, input]))
@@ -225,6 +229,38 @@ export function parseDeliveryDraft(raw: unknown, context: DeliveryValidationCont
     }
   }
   return parsed.data
+}
+
+const advisoryEnvelope = draftSchema.extend({ rules: z.array(z.unknown()).max(MAX_RULES) })
+
+// A tool-free suggestion has no activation path. Formal revisions always use parseDeliveryDraft directly.
+export function parseAdvisoryDraft(text: string, context: DeliveryValidationContext) {
+  const envelope = advisoryEnvelope.parse(readBoundedDraft(text))
+  const seen = new Set<string>()
+  const accepted: DeliveryRule[] = []
+  const rejected: { position: number; ruleId?: string; requirementId?: string }[] = []
+  for (const [index, raw] of envelope.rules.entries()) {
+    const rule = isObject(raw) ? raw : {}
+    const ruleId = identifier.safeParse(rule.id).data
+    if (ruleId && seen.has(ruleId)) throw new Error('Duplicate advisory rule ID')
+    if (ruleId) seen.add(ruleId)
+    try {
+      if (rule.kind === 'function' && Object.hasOwn(rule, 'input')) {
+        // Narrowing the scope proves that every expression branch uses only the repeated alias.
+        const { input, ...candidate } = rule
+        const inputs = context.inputs.filter(item => item.alias === input)
+        accepted.push(parseDeliveryDraft({ rules: [candidate] }, { ...context, inputs }).rules[0])
+      } else {
+        accepted.push(parseDeliveryDraft({ rules: [raw] }, context).rules[0])
+      }
+    } catch {
+      const requirementId = context.requirements.find(item => item.id === rule.requirementId)?.id
+      rejected.push({ position: index + 1, ruleId, requirementId })
+    }
+  }
+  // Charge the shared expression budget and verify all fixture references before any execution.
+  const draft = parseDeliveryDraft({ ...envelope, rules: accepted }, context)
+  return { draft, rejected }
 }
 
 function parseJson(text: string): unknown {
