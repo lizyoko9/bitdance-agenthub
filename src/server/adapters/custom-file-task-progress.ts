@@ -7,6 +7,16 @@ import type { ToolResult } from '@/server/tools/types'
 
 const MAX_NOTE_BYTES = 2048
 
+function encodeDetails(value: unknown): string {
+  return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
+}
+
+function largestFirst<T>(records: T[]): T[] {
+  return records.map((item, index) => ({ item, index, bytes: Buffer.byteLength(JSON.stringify(encodeDetails(item))) }))
+    .sort((a, b) => b.bytes - a.bytes || b.index - a.index)
+    .map(record => record.item)
+}
+
 export class CustomFileTaskProgress {
   private readonly tools = { succeeded: 0, failed: 0, denied: 0 }
   private readonly written = new Set<string>()
@@ -47,15 +57,16 @@ export class CustomFileTaskProgress {
     const targets = this.plan.targets.map(({ path, format }) => ({
       path, format, fsWriteObserved: this.written.has(path) || undefined,
     }))
-    const pending = this.plan.requirements.filter(item => item.kind !== 'unsupported')
+    let pending = this.plan.requirements.filter(item => item.kind !== 'unsupported')
       .map(item => ({ ...item, requirement: undefined }))
     const unsupported = this.plan.requirements.length - pending.length
-    let omitted = 0
-    while (true) {
-      const details = JSON.stringify({
+    const total = targets.length + pending.length
+    const render = (checks = pending) => {
+      const omitted = total - targets.length - checks.length
+      const details = encodeDetails({
         intent: this.plan.intent, tools: { ...this.tools, denied: this.tools.denied || undefined },
-        targets, pending, unsupported, omitted: omitted || undefined,
-      }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')
+        targets, pending: checks, unsupported, omitted: omitted || undefined,
+      })
       const message = {
         role: 'user' as const,
         content: '<file_task_progress>\nHub status only. Original request governs. All targets and requirements await verification.\n'
@@ -63,8 +74,21 @@ export class CustomFileTaskProgress {
       }
       // Include the wire envelope and separator. Only omit whole records.
       if (Buffer.byteLength(JSON.stringify(message)) + 1 <= MAX_NOTE_BYTES) return message
-      if (!pending.pop() && !targets.pop()) return
-      omitted++
     }
+    const full = render()
+    if (full) return full
+
+    // Preserve targets first, then as many complete checks as fit in their original order.
+    for (const target of largestFirst(targets)) {
+      if (render([])) break
+      targets.splice(targets.indexOf(target), 1)
+      pending = pending.filter(item => item.path !== target.path)
+    }
+    for (const check of largestFirst(pending)) {
+      const note = render()
+      if (note) return note
+      pending.splice(pending.indexOf(check), 1)
+    }
+    return render()
   }
 }
