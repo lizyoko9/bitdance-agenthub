@@ -357,6 +357,44 @@ describe('AgentRunner DAG scheduling through real conversation services', () => 
     expect(fixture.events.filter((e) => e.type === 'dispatch.start' && e.taskId === 'verify')).toHaveLength(1)
   }, 15000)
 
+  it('keeps missing-cwd and rejected commands pending while reporting a real exit 23 as failed', async () => {
+    const { pendingBashCommands } = await import('./pending-bash-commands')
+    const fixture = await scenario([
+      { id: 'verify', requiredCommands: [
+        { command: 'node check.cjs', cwd: 'missing' },
+        { command: 'pnpm install --offline' },
+        { command: 'node check.cjs' },
+      ] },
+      { id: 'publish', dependsOn: ['verify'] },
+    ], {}, { manualReview: true })
+    expect(pending.approve((await review(fixture)).id).ok).toBe(true)
+    await started(fixture, ['verify'])
+    const worker = fixture.workers.get('verify')!
+    writeFileSync(path.join(worker.input!.workspacePath, 'check.cjs'), 'process.exit(23)')
+    const unsubscribe = eventBus.subscribe(({ event }) => {
+      if (event.conversationId === fixture.conversationId && event.type === 'bash_command.pending') {
+        setImmediate(() => pendingBashCommands.reject(event.pendingCommand.id))
+      }
+    })
+    try {
+      worker.finish.resolve()
+      expect(pending.reject((await review(fixture)).id)).toBe(true)
+      expect((await fixture.ended.promise).status).toBe('complete')
+      expect(terminal(fixture, 'verify')).toMatchObject([{ status: 'failed', error: expect.stringContaining('missing') }])
+      expect(terminal(fixture, 'publish')).toMatchObject([{ status: 'skipped' }])
+      expect(worker.input!.prompt).toContain('User rejected command execution')
+      expect(worker.input!.prompt).toContain('exitCode="23"')
+      for (const prompt of [worker.input!.prompt, adapter.planPrompts[1], adapter.aggregatePrompts[0]]) {
+        const checks = progress(prompt)
+        expect(checks).toContain('<command cwd="missing" status="pending">node check.cjs</command>')
+        expect(checks).toContain('<command cwd="." status="pending">pnpm install --offline</command>')
+        expect(checks).toContain('<command cwd="." status="failed">node check.cjs</command>')
+      }
+    } finally {
+      unsubscribe()
+    }
+  }, 15000)
+
   it('cannot reuse a previous success after preparation is denied on the next attempt', async () => {
     const { pendingBashCommands } = await import('./pending-bash-commands')
     const fixture = await scenario([
@@ -380,6 +418,7 @@ describe('AgentRunner DAG scheduling through real conversation services', () => 
       await vi.waitFor(() => expect(terminal(fixture, 'verify')).toHaveLength(1), { timeout: 10000 })
       expect(fixture.events.filter((event) => event.type === 'bash_command.pending')).toHaveLength(3)
       expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('pnpm install') })
+      expect(progress(worker.input!.prompt)).toContain('<command cwd="." status="pending">cd frontend &amp;&amp; node check.cjs</command>')
     } finally {
       unsubscribe()
     }

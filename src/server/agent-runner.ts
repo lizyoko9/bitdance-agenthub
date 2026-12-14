@@ -1671,7 +1671,7 @@ async function runRequiredCommands(
       continue
     }
     if (prepare) {
-      const prepareResult = await runSupervisorCommand(
+      const { verification: prepareResult } = await runSupervisorCommand(
         {
           command: prepare.command,
           cwd: prepare.cwd,
@@ -1688,7 +1688,7 @@ async function runRequiredCommands(
 
     let failed: VerificationCommandResult | undefined
     for (const command of expanded.commands) {
-      const commandResult = await runSupervisorCommand(
+      const { verification: commandResult, hasReceipt } = await runSupervisorCommand(
         {
           command,
           cwd: expanded.cwd,
@@ -1701,12 +1701,14 @@ async function runRequiredCommands(
       )
       results.push(commandResult)
       if (!commandResult.ok) {
+        // 未取得 Bash 执行回执仍阻止验收，但不能把拒绝或启动失败说成命令实跑失败。
+        if (hasReceipt) checks[index] = 'failed'
         failed = commandResult
         break
       }
     }
 
-    checks[index] = failed ? 'failed' : 'succeeded'
+    if (!failed) checks[index] = 'succeeded'
     // Bash 已记录每个子命令的实际目录，整条计划命令在切换目录前的起点对账。
     recordRunCommand(runId, {
       command: required.command,
@@ -1727,7 +1729,7 @@ async function runSupervisorCommand(
   runId: string,
   ctx: DagContext,
   prepare: boolean,
-): Promise<VerificationCommandResult> {
+): Promise<{ verification: VerificationCommandResult; hasReceipt: boolean }> {
   const result = await executeBashCommand(
     { ...command, evidenceKind: prepare ? 'prepare' : 'verification' },
     {
@@ -1739,7 +1741,7 @@ async function runSupervisorCommand(
     },
   )
 
-  return toVerificationCommandResult(result, command, prepare)
+  return { verification: toVerificationCommandResult(result, command, prepare), hasReceipt: result.ok }
 }
 
 function expandRequiredCommand(
