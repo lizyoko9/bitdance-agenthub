@@ -106,14 +106,20 @@ const draftSchema = z.strictObject({
 export type DeliveryRule = z.infer<typeof ruleSchema>
 export type DeliveryDraft = z.infer<typeof draftSchema>
 
-export const DELIVERY_VALIDATION_GRAMMAR = [
-  'Return only a JSON object {"rules":[...]}. Each rule has unique id, requirementId from the supplied requirements, title and kind.',
+export const DELIVERY_RULE_KINDS = [
   'Rule kinds: presence {input}; json_shape {input,shape}; markdown_heading {input,heading,level?}; function {expression}; unverified {reason}. Input names are supplied aliases.',
   'A JSON shape is {types:[object|array|string|number|boolean|null],fields?:[{key,shape,required?:boolean}],values?:shape,items?:shape,exactFields?:boolean}. Fields are required by default. values checks each object value; items checks each array item. exactFields permits only listed fields.',
   'Expression nodes: {op:"literal",value:<scalar>}, {op:"input",alias}, {op:"item"}, {op:"field",value,key}, {op:"is_type",value,types}, {op:"count"|"sum"|"not",value}, {op:"and"|"or",values:[...]}, {op:"equals"|"add",left,right}, {op:"every",value,predicate}. Node operands are expression nodes unless a name, field key, type list or scalar is specified.',
   'A function returns a boolean and references at least one supplied input. field reads an object field. count counts array items, object keys or UTF-16 code units in a string. sum adds a numeric array. add and sum require finite numbers. equals compares scalars of the same type. every checks an array or object values, with item referring to the current value inside predicate.',
+].join('\n')
+
+export const DELIVERY_RULE_BOUNDS = 'Use up to 32 rules and at most 256 nodes across all shapes and functions, with at most 12 levels of shape or expression nesting. State requirements outside these operations as unverified. Do not invent requirements, paths, values or evidence.'
+
+export const DELIVERY_VALIDATION_GRAMMAR = [
+  'Return only a JSON object {"rules":[...]}. Each rule has unique id, requirementId from the supplied requirements, title and kind.',
+  DELIVERY_RULE_KINDS,
   'Optional suggestedFixtures are review candidates only: [{ruleId,expected:"pass"|"fail",inputs:{alias:"input bytes as text"}}]. Use only known custom function IDs, declared aliases and small synthetic input examples.',
-  'Use up to 32 rules and at most 256 nodes across all shapes and functions, with at most 12 levels of shape or expression nesting. State requirements outside these operations as unverified. Do not invent requirements, paths, values or evidence.',
+  DELIVERY_RULE_BOUNDS,
 ].join('\n')
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -231,13 +237,41 @@ export function parseDeliveryDraft(raw: unknown, context: DeliveryValidationCont
   return parsed.data
 }
 
-const advisoryEnvelope = draftSchema.extend({ rules: z.array(z.unknown()).max(MAX_RULES) })
+const evidenceList = z.array(z.unknown()).max(MAX_RULES).optional()
+const advisoryEnvelope = draftSchema.extend({
+  rules: z.array(z.unknown()).max(MAX_RULES),
+  facts: evidenceList,
+  constraints: evidenceList,
+  deliverables: z.array(z.unknown()).max(MAX_DELIVERY_INPUTS).optional(),
+})
+
+const field = z.string().regex(/^[\p{L}\p{N}_-]{1,128}$/u)
+const collectionFields = { ...namedRuleFields, constraintId: identifier, input: identifier, collection: field, key: field }
+const collectionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...collectionFields, kind: z.literal('unique_by') }),
+  z.strictObject({ ...collectionFields, kind: z.literal('match_facts'), factIds: z.array(identifier).min(1).max(MAX_RULES) }),
+  z.strictObject({
+    ...collectionFields, kind: z.literal('match_collection'), otherInput: identifier, value: field,
+    otherCollection: field.optional(), heading: shortText.optional(), signed: z.boolean().optional(), nonzero: z.boolean().optional(),
+  }),
+])
+export type CollectionRule = z.infer<typeof collectionSchema>
+export type AdvisoryEvidence = Pick<z.infer<typeof advisoryEnvelope>, 'facts' | 'constraints' | 'deliverables'>
+
+export interface BoundCollectionCheck {
+  kind: 'collection'
+  id: string
+  requirementId: string
+  title: string
+  run: (read: (alias: string) => EvaluatedValue, step: () => void) => Pick<DeliveryCheck, 'status' | 'location' | 'reason'>
+}
 
 // A tool-free suggestion has no activation path. Formal revisions always use parseDeliveryDraft directly.
 export function parseAdvisoryDraft(text: string, context: DeliveryValidationContext) {
   const envelope = advisoryEnvelope.parse(readBoundedDraft(text))
   const seen = new Set<string>()
   const accepted: DeliveryRule[] = []
+  const collections: { index: number; rule: CollectionRule }[] = []
   const rejected: { position: number; ruleId?: string; requirementId?: string }[] = []
   for (const [index, raw] of envelope.rules.entries()) {
     const rule = isObject(raw) ? raw : {}
@@ -245,7 +279,11 @@ export function parseAdvisoryDraft(text: string, context: DeliveryValidationCont
     if (ruleId && seen.has(ruleId)) throw new Error('Duplicate advisory rule ID')
     if (ruleId) seen.add(ruleId)
     try {
-      if (rule.kind === 'function' && Object.hasOwn(rule, 'input')) {
+      if (rule.kind === 'unique_by' || rule.kind === 'match_facts' || rule.kind === 'match_collection') {
+        const parsed = collectionSchema.parse(rule)
+        if (!context.requirements.some(item => item.id === parsed.requirementId)) throw new Error('Unknown source line')
+        collections.push({ index: accepted.length + collections.length, rule: parsed })
+      } else if (rule.kind === 'function' && Object.hasOwn(rule, 'input')) {
         // Narrowing the scope proves that every expression branch uses only the repeated alias.
         const { input, ...candidate } = rule
         const inputs = context.inputs.filter(item => item.alias === input)
@@ -259,8 +297,9 @@ export function parseAdvisoryDraft(text: string, context: DeliveryValidationCont
     }
   }
   // Charge the shared expression budget and verify all fixture references before any execution.
-  const draft = parseDeliveryDraft({ ...envelope, rules: accepted }, context)
-  return { draft, rejected }
+  const { facts, constraints, deliverables, suggestedFixtures } = envelope
+  const draft = parseDeliveryDraft({ rules: accepted, suggestedFixtures }, context)
+  return { draft, rejected, collections, evidence: { facts, constraints, deliverables } }
 }
 
 function parseJson(text: string): unknown {
@@ -460,7 +499,7 @@ function evaluateExpression(
 }
 
 function evaluateRules(
-  rules: DeliveryRule[],
+  rules: (DeliveryRule | BoundCollectionCheck)[],
   context: DeliveryValidationContext,
   snapshots: Record<string, DeliverySnapshot>,
   requireEveryEvidence = false,
@@ -498,6 +537,7 @@ function evaluateRules(
     try {
       step()
       switch (rule.kind) {
+        case 'collection': return { ...base, ...rule.run(inputValue, step) }
         case 'unverified': return { ...base, status: 'unverified', reason: rule.reason }
         case 'presence': {
           const input = own(snapshots, rule.input)
@@ -543,7 +583,16 @@ export function evaluateDeliveryDraft(
   snapshots: Record<string, DeliverySnapshot>,
   options?: { requireEveryEvidence?: boolean },
 ): { status: DeliveryStatus; checks: DeliveryCheck[] } {
-  const checks = evaluateRules(draft.rules, context, snapshots, options?.requireEveryEvidence)
+  return evaluateBoundRules(draft.rules, context, snapshots, options?.requireEveryEvidence)
+}
+
+export function evaluateBoundRules(
+  rules: (DeliveryRule | BoundCollectionCheck)[],
+  context: DeliveryValidationContext,
+  snapshots: Record<string, DeliverySnapshot>,
+  requireEveryEvidence = false,
+): { status: DeliveryStatus; checks: DeliveryCheck[] } {
+  const checks = evaluateRules(rules, context, snapshots, requireEveryEvidence)
   const covered = new Set(checks.map(check => check.requirementId))
   for (const requirement of context.requirements) {
     if (!covered.has(requirement.id)) checks.push({
