@@ -1,0 +1,64 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import { expect, it } from 'vitest'
+
+import { fileDeliveryAdvisoryMarkdown, type FileDeliveryAdvisory } from '@/shared/file-delivery-check'
+
+import { PartList } from './message-parts'
+
+const advisory: FileDeliveryAdvisory = {
+  origin: 'agent', sourcePath: 'source.md', sourceSha256: 'a'.repeat(64), generatorRunId: 'child-run',
+  status: 'fail', checks: [
+    { status: 'pass', line: 2, title: '核对行数' },
+    { status: 'fail', line: 3, title: '核对差额', ruleId: 'delta', location: '$.rows[1].delta' },
+    { status: 'unverified', line: 4, title: '核对说明', reason: '未覆盖' },
+  ],
+}
+
+function receipt(source?: FileDeliveryAdvisory) {
+  return renderToStaticMarkup(createElement(PartList, {
+    conversationId: 'conversation',
+    parts: [{ type: 'file_delivery_checks', advisory: source, checks: [{
+      path: 'report.json', format: 'json', status: 'pass',
+      evidence: { intent: 'update', change: 'changed', write: 'verified' },
+    }] }],
+  }))
+}
+
+it('separates source results and locations from successful basic file checks', () => {
+  expect(receipt()).not.toContain('辅助检查')
+  const html = receipt(advisory)
+  expect(html).toContain('交付文件基础检查')
+  expect(html).toContain('基础检查通过')
+  expect(html).not.toContain('交付检查通过')
+  expect(html).toContain('辅助检查 · 通过 1 项 · 失败 1 项 · 未验证 1 项')
+  expect(html).toContain('Agent 指令中的来源 · source.md')
+  expect(html).toContain('失败 · 第 3 行 · 核对差额 · $.rows[1].delta')
+  expect(html).toContain('未验证 · 第 4 行 · 核对说明 · 未覆盖')
+  expect(html).not.toContain('<button')
+})
+
+it('shows a source check with no evaluable rules as unverified', () => {
+  const empty: FileDeliveryAdvisory = { origin: 'user', status: 'pass', checks: [], reason: '缺少完整读取回执。' }
+  for (const text of [receipt(empty), fileDeliveryAdvisoryMarkdown(empty)]) {
+    expect(text).toContain('辅助检查 · 未验证')
+    expect(text).toContain('缺少完整读取回执。')
+  }
+})
+
+it('keeps generated rule text literal in the web, mobile Markdown and conversation export', () => {
+  const source: FileDeliveryAdvisory = { ...advisory, checks: [
+    ...advisory.checks, { status: 'unverified', title: '`\n![image](https://example.com/image.png)<img />' },
+  ] }
+  expect(receipt(source)).not.toContain('<img')
+  for (const includeProvenance of [true, false]) {
+    const markdown = fileDeliveryAdvisoryMarkdown(source, includeProvenance)
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, { remarkPlugins: [remarkGfm] }, markdown))
+    expect(html).not.toContain('<img')
+    expect(html).toContain('核对差额 · $.rows[1].delta')
+    expect(html.includes('child-run')).toBe(includeProvenance)
+    expect(html.includes('a'.repeat(64))).toBe(includeProvenance)
+  }
+})

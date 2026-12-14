@@ -1403,6 +1403,7 @@ function areMessagePartsEquivalent(a: MessagePart, b: MessagePart): boolean {
       return b.type === 'delivery_acceptance' && areUnknownValuesEquivalent(a.acceptance, b.acceptance)
     case 'file_delivery_checks':
       return b.type === 'file_delivery_checks' && areUnknownValuesEquivalent(a.checks, b.checks)
+        && areUnknownValuesEquivalent(a.advisory, b.advisory)
     case 'image_attachment':
     case 'file_attachment':
       return (

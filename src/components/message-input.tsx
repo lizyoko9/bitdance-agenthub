@@ -50,6 +50,7 @@ import {
 import { getToolDisplayName } from '@/lib/tool-display'
 import { emitUiCommand } from '@/lib/ui-command-events'
 import { cn } from '@/lib/utils'
+import { fileDeliveryAdvisoryMarkdown } from '@/shared/file-delivery-check'
 import { canEditIsolatedProject } from '@/shared/isolated-workspace'
 import { useAppStore, usePendingAttachments, usePendingPlanReviewForConversation, useTopLevelRunningRuns } from '@/stores/app-store'
 
@@ -200,7 +201,7 @@ function renderMessagePartForExport(part: MessageRow['parts'][number]): string {
       ].join('\n')
     case 'file_delivery_checks':
       return [
-        'File checks',
+        part.advisory ? 'Basic file checks' : 'File checks',
         ...part.checks.flatMap((check) => {
           const { evidence, formatStatus, requirements } = check
           return [
@@ -217,6 +218,7 @@ function renderMessagePartForExport(part: MessageRow['parts'][number]): string {
             ].filter(Boolean).join(' · ')),
           ]
         }),
+        ...(part.advisory ? ['', fileDeliveryAdvisoryMarkdown(part.advisory, true)] : []),
       ].join('\n')
     case 'image_attachment':
     case 'file_attachment':

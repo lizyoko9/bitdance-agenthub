@@ -19,7 +19,7 @@ import type {
   TaskResultReport,
 } from '@/shared/types'
 import type { DeliveryReceiptView, DeliveryRunAcceptance } from '@/shared/delivery-validation'
-import type { FileDeliveryCheck, FileDeliveryEvidence, FileDeliveryTarget } from '@/shared/file-delivery-check'
+import type { FileDeliveryAdvisory, FileDeliveryCheck, FileDeliveryEvidence, FileDeliveryTarget } from '@/shared/file-delivery-check'
 import { canEditIsolatedProject } from '@/shared/isolated-workspace'
 import { estimateTokens, getModelLimits } from '@/shared/model-registry'
 import { buildSkillContext, skillInlineBudget } from '@/shared/skill-context'
@@ -37,6 +37,8 @@ import {
 } from './context-compaction-service'
 import { buildHistoryFor } from './conversation-context'
 import { saveCustomContextProjection } from './custom-context-projection-service'
+import { assessDeliverySource, bindDeliverySource, unverifiedAdvisory } from './delivery-advisory'
+import { advisoryGrammar } from './delivery-advisory-rules'
 import type { FormalDeliveryProduction } from './delivery-validation-service'
 import { deliveryWorkspaceIdentityMatches, sameDeliveryWorkspaceIdentity, type DeliveryWorkspaceIdentity } from './delivery-validation-snapshot'
 import {
@@ -69,7 +71,7 @@ import { detectOverlapConflicts, type TaskExecutionWrites } from './dispatch-ove
 import { evidenceGatesEnabled } from './eval-flags'
 import { eventBus } from './event-bus'
 import { captureFileDeliveryBaseline, checkFileDelivery } from './file-delivery-check'
-import { selectFileDeliveryPlan, type FileDeliveryPlan } from './file-delivery-plan'
+import { selectFileDeliveryPlan, selectOrdinaryDelivery, type FileDeliveryPlan } from './file-delivery-plan'
 import { newArtifactId, newMessageId, newRunId } from './ids'
 import {
   ISOLATED_WORKSPACE_PATH,
@@ -152,6 +154,7 @@ interface PreparedFileDelivery {
   sourceText: string
   intent: FileDeliveryEvidence['intent']
   checks: FileDeliveryCheck[]
+  advisory?: FileDeliveryAdvisory
   scopeNote?: string
 }
 
@@ -274,6 +277,7 @@ const DELIVERY_DRAFT_SYSTEM_PROMPT = [
 
 interface DeliveryDraftGeneration {
   prompt: string
+  expectedAgent?: AgentRow
   result?: { modelId: string; candidate: string }
 }
 
@@ -327,6 +331,8 @@ export async function generateDeliveryValidationDraft(args: {
   agentId: string
   triggerMessageId: string
   parentRunId?: string
+  expectedAgent?: AgentRow
+  onGeneratorStart?: (runId: string) => void
   requirements: { id: string; quote: string }[]
   inputs: { alias: string; format: string }[]
   grammar: string
@@ -360,7 +366,7 @@ export async function generateDeliveryValidationDraft(args: {
     signals.push(controller.signal)
   }
 
-  const generation: DeliveryDraftGeneration = { prompt }
+  const generation: DeliveryDraftGeneration = { prompt, expectedAgent: args.expectedAgent }
   const { runId, promise } = startRun({
     agentId: args.agentId,
     conversationId: args.conversationId,
@@ -368,6 +374,7 @@ export async function generateDeliveryValidationDraft(args: {
     parentRunId: args.parentRunId,
     parentSignal: AbortSignal.any(signals),
   }, generation)
+  args.onGeneratorStart?.(runId)
   const result = await promise
   if (deadline.aborted) throw new Error('Delivery rule generation timed out after 45 seconds.')
   if (args.signal.aborted || result.status === 'aborted') throw new Error('Delivery rule generation was cancelled.')
@@ -461,7 +468,13 @@ async function executeRun(
         )
       }
     }
-    const filePlan = ordinaryFileDeliveryPlan(args, agent, triggerMessage, prompt)
+    const task = ordinaryFileDeliveryPlan(args, agent, triggerMessage, prompt)
+    const filePlan = task?.plan
+    // Source-prefixed requests add observations only. Preserve the original correction and prompt scope.
+    const directPlan = task?.directPlan
+    const source = task?.source && await bindDeliverySource(
+      workspace, task.source, task.plan.targets, agent.toolNames.includes('fs_read'), signal,
+    )
     const baseline = filePlan && filePlan.intent !== 'verify'
       ? await captureFileDeliveryBaseline(workspace, filePlan, signal).catch(() => undefined)
       : undefined
@@ -478,21 +491,23 @@ async function executeRun(
         else writes.delete(absolutePath)
       }
     } : formalProduction?.collect
-    const assessFiles = filePlan && (() => checkFileDelivery(workspace, filePlan, baseline, writes, signal).catch(() => undefined))
+    const assessFiles = filePlan && ((retain = false) =>
+      checkFileDelivery(workspace, filePlan, baseline, writes, signal, retain).catch(() => undefined))
     let firstAssessment: Awaited<ReturnType<typeof checkFileDelivery>> | undefined
     let correctionPrepared = false
     const prepareCorrection: PrepareDeliveryCorrection | undefined =
-      filePlan && baseline?.root && captureDeliveryWrites && assessFiles ? async () => {
+      directPlan && baseline?.root && captureDeliveryWrites && assessFiles ? async () => {
         if (!hasAutomaticDeliveryWrite(workspace)) return
         captureDeliveryWrites(getRunToolEvidence(runId))
         firstAssessment = await assessFiles()
-        const correction = firstAssessment?.root && prepareFileCorrection(workspace, filePlan, firstAssessment, signal)
+        const correction = firstAssessment?.root && prepareFileCorrection(workspace, directPlan, firstAssessment, signal)
         correctionPrepared = !!correction
         return correction
       } : undefined
     const result = agent.isOrchestrator
       ? await executeOrchestratorRun(runId, signal, args, agent, workspace, prompt, attachments)
-      : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments, captureDeliveryWrites, prepareCorrection, filePlan)
+      : await executeSimpleRun(runId, signal, args, agent, workspace, prompt, attachments,
+        captureDeliveryWrites, prepareCorrection, directPlan, source?.observeRead)
     if (signal.aborted) {
       return await finalize(runId, args, 'aborted', result)
     }
@@ -501,13 +516,27 @@ async function executeRun(
       return await finalize(runId, args, 'complete', result, undefined, true, { formal: pending })
     }
     if (filePlan && assessFiles) {
-      const assessment = (!correctionPrepared ? firstAssessment : undefined) ?? await assessFiles()
+      const first = (!correctionPrepared ? firstAssessment : undefined) ?? await assessFiles()
+      const scoped = source && await assessDeliverySource(source, first, () => assessFiles(true), async context => {
+        if (!getCurrentDeliveryWorkspace(db, workspace) || !isCurrentDeliveryTrigger(db, args, prompt) ||
+            !agentRegistry.usesDefaultCustom()) {
+          throw new Error('Delivery source scope changed')
+        }
+        return generateDeliveryValidationDraft({
+          conversationId: args.conversationId, agentId: agent.id, triggerMessageId: args.triggerMessageId,
+          parentRunId: runId, expectedAgent: agent, ...context, grammar: advisoryGrammar(context), signal,
+          onGeneratorStart(generatorRunId) {
+            if (source.provenance) source.provenance.generatorRunId = generatorRunId
+          },
+        })
+      })
+      const assessment = scoped ? scoped.assessment : first
       if (signal.aborted) return await finalize(runId, args, 'aborted', result)
       const checks = assessment?.checks ?? unverifiedFileDelivery(
         filePlan.targets, filePlan.intent, '暂时无法读取交付文件的完整快照。',
       )
       return await finalize(runId, args, 'complete', result, undefined, true, {
-        files: { workspace, root: assessment?.root, sourceText: prompt, intent: filePlan.intent, checks },
+        files: { workspace, root: assessment?.root, sourceText: prompt, intent: filePlan.intent, checks, advisory: scoped?.advisory },
       })
     }
     return await finalize(runId, args, 'complete', result)
@@ -531,13 +560,14 @@ function ordinaryFileDeliveryPlan(args: RunArgs, agent: AgentRow, trigger: Messa
   if (args.deliveryValidationRevisionId || !isOrdinaryCustomRun(agent, args)
     || trigger.role !== 'user' || trigger.status !== 'complete' || trigger.parentMessageId
     || trigger.parts.length !== 1 || trigger.parts[0].type !== 'text') return
-  const plan = selectFileDeliveryPlan(prompt)
-  if (!plan) return
-
   const conversation = db.select({ mode: schema.conversations.mode, agentIds: schema.conversations.agentIds })
     .from(schema.conversations).where(eq(schema.conversations.id, args.conversationId)).get()
-  return conversation?.mode === 'single' && conversation.agentIds.length === 1
-    && conversation.agentIds[0] === agent.id ? plan : undefined
+  if (conversation?.mode !== 'single' || conversation.agentIds.length !== 1 || conversation.agentIds[0] !== agent.id) return
+  if (process.env.AGENTHUB_CUSTOM_SOURCE_CHECKS !== 'off' && agentRegistry.usesDefaultCustom?.()) {
+    return selectOrdinaryDelivery(prompt, agent.systemPrompt)
+  }
+  const plan = selectFileDeliveryPlan(prompt)
+  return plan && { plan, directPlan: plan, source: undefined }
 }
 
 function deliveryWritePath(absolutePath: string): string {
@@ -751,13 +781,22 @@ async function executeDeliveryDraftRun(
   if (trigger.role !== 'user' || trigger.status !== 'complete') {
     return finish('failed', 'Delivery rule generation requires a complete user source message.')
   }
+  const expected = generation.expectedAgent
+  if (expected && (!agent.toolNames.includes('fs_read') ||
+    agent.modelProvider !== expected.modelProvider || agent.modelId !== expected.modelId ||
+    agent.apiBaseUrl !== expected.apiBaseUrl || agent.apiKey !== expected.apiKey || agent.systemPrompt !== expected.systemPrompt)) {
+    return finish('failed', 'The source check Agent configuration changed.')
+  }
 
   let requests = 0
+  const requestSettings = expected && agent.modelProvider === 'deepseek'
+    ? { reasoning_effort: 'none' as const, thinking: { type: 'disabled' }, max_tokens: 4096 }
+    : { max_completion_tokens: 4096 }
   const adapter = new CustomAgentAdapter({
     maxTurns: 1,
     maxRetries: 0,
     requestTimeoutMs: DELIVERY_DRAFT_TIMEOUT_MS,
-    requestSettings: { max_completion_tokens: 4096 },
+    requestSettings,
     textOnlyResponseMaxBytes: MAX_DELIVERY_DRAFT_RESPONSE_BYTES,
     requestPolicy: {
       beforeRequest(_context, bodyBytes, requestSignal) {
@@ -826,6 +865,7 @@ async function executeSimpleRun(
   captureDeliveryWrites?: (evidence: RunToolEvidence) => void,
   prepareCorrection?: PrepareDeliveryCorrection,
   filePlan?: FileDeliveryPlan,
+  observeRead?: (result: unknown) => void,
 ): Promise<RunExecutionResult> {
   const baseToolNames = args.overrideToolNames ?? agent.toolNames
   const toolNames = args.requireTaskReport
@@ -842,7 +882,7 @@ async function executeSimpleRun(
     : adapter.stream(input, signal)
 
   try {
-    const result = await consumeStream(stream, args.agentId, runId)
+    const result = await consumeStream(stream, args.agentId, runId, undefined, observeRead)
     if (args.parentRunId) return result
 
     const evidence = getRunToolEvidence(runId)
@@ -1981,6 +2021,7 @@ async function consumeStream(
   agentId: string,
   runId: string,
   onToolCall?: (event: ToolCallEvent) => ToolCallControl,
+  observeRead?: (result: unknown) => void,
 ): Promise<RunExecutionResult> {
   const partsBuffer = new Map<string, MessagePart[]>()
   const artifactIds: string[] = []
@@ -2039,6 +2080,7 @@ async function consumeStream(
       if (event.type === 'message.end') currentMessageId = null
       if (event.type === 'tool.result') {
         const toolName = toolNameByCallId.get(event.callId)
+        if (toolName === 'fs_read' && !event.isError) observeRead?.(event.result)
         if (toolName && !event.isError && isTaskResultReportToolName(toolName)) {
           const report = readTaskResultReportFromToolResult(event.result)
           if (report) taskReport = report
@@ -2334,13 +2376,7 @@ function getCurrentDeliveryWorkspace(tx: Pick<typeof db, 'select'>, expected: Wo
     && workspace.rootPath === expected.rootPath && workspace.boundPath === expected.boundPath ? workspace : undefined
 }
 
-function persistFileDeliveryChecks(
-  tx: Pick<typeof db, 'select' | 'insert'>,
-  runId: string,
-  args: RunArgs,
-  prepared: PreparedFileDelivery,
-  createdAt: number,
-): MessageRecord | undefined {
+function isCurrentDeliveryTrigger(tx: Pick<typeof db, 'select'>, args: RunArgs, sourceText: string): boolean {
   const trigger = tx.select({ parts: schema.messages.parts }).from(schema.messages).where(and(
     eq(schema.messages.id, args.triggerMessageId),
     eq(schema.messages.conversationId, args.conversationId),
@@ -2348,13 +2384,25 @@ function persistFileDeliveryChecks(
     eq(schema.messages.status, 'complete'),
   )).get()
   const part = trigger?.parts[0]
-  if (trigger?.parts.length !== 1 || part?.type !== 'text' || part.content !== prepared.sourceText) return
+  return trigger?.parts.length === 1 && part?.type === 'text' && part.content === sourceText
+}
+
+function persistFileDeliveryChecks(
+  tx: Pick<typeof db, 'select' | 'insert'>,
+  runId: string,
+  args: RunArgs,
+  prepared: PreparedFileDelivery,
+  createdAt: number,
+): MessageRecord | undefined {
+  if (!isCurrentDeliveryTrigger(tx, args, prepared.sourceText)) return
 
   const workspace = getCurrentDeliveryWorkspace(tx, prepared.workspace)
   const sameWorkspace = workspace && (!prepared.root || deliveryWorkspaceIdentityMatches(workspace, prepared.root))
   const checks = sameWorkspace ? prepared.checks : unverifiedFileDelivery(
     prepared.checks, prepared.intent, '工作目录绑定在运行期间发生变化。',
   )
+  const advisory = prepared.advisory && (sameWorkspace ? prepared.advisory
+    : unverifiedAdvisory(prepared.advisory, '工作目录绑定在运行期间发生变化。'))
   const message: MessageRecord = {
     id: newMessageId(),
     conversationId: args.conversationId,
@@ -2362,7 +2410,7 @@ function persistFileDeliveryChecks(
     agentId: null,
     parts: [
       ...(prepared.scopeNote ? [{ type: 'text' as const, content: prepared.scopeNote }] : []),
-      { type: 'file_delivery_checks', checks },
+      { type: 'file_delivery_checks', checks, ...(advisory ? { advisory } : {}) },
     ],
     status: 'complete',
     parentMessageId: args.triggerMessageId,

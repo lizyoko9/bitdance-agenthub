@@ -352,10 +352,11 @@ function evaluateExpression(
   node: DeliveryExpression,
   input: (alias: string) => EvaluatedValue,
   step: () => void,
+  requireEveryEvidence: boolean,
   currentItem?: EvaluatedValue,
 ): EvaluatedValue {
   step()
-  const evaluate = (expression: DeliveryExpression) => evaluateExpression(expression, input, step, currentItem)
+  const evaluate = (expression: DeliveryExpression) => evaluateExpression(expression, input, step, requireEveryEvidence, currentItem)
   switch (node.op) {
     case 'literal': return { value: node.value }
     case 'input': return input(node.alias)
@@ -409,11 +410,12 @@ function evaluateExpression(
       const source = evaluate(node.value)
       if (!Array.isArray(source.value) && !isObject(source.value)) throw new Unverified('Every requires an array or object')
       const entries = Object.entries(source.value)
+      if (requireEveryEvidence && !entries.length) throw new Unverified('集合为空，没有可核对的记录。')
       if (entries.length > MAX_CHECK_STEPS) throw new Unverified('Expression has too many collection entries')
       for (const [key, value] of entries) {
         step()
         const location = fieldLocation(source.location ?? '$', Array.isArray(source.value) ? Number(key) : key)
-        const next = evaluateExpression(node.predicate, input, step, { value, location })
+        const next = evaluateExpression(node.predicate, input, step, requireEveryEvidence, { value, location })
         if (!boolean(next.value)) return { value: false, location: next.location ?? location }
       }
       return { value: true, location: source.location }
@@ -425,6 +427,7 @@ function evaluateRules(
   rules: DeliveryRule[],
   context: DeliveryValidationContext,
   snapshots: Record<string, DeliverySnapshot>,
+  requireEveryEvidence = false,
 ): DeliveryCheck[] {
   const inputs = new Map(context.inputs.map(input => [input.alias, input]))
   const parsed = new Map<string, EvaluatedValue | InvalidJson>()
@@ -480,7 +483,7 @@ function evaluateRules(
           }
         }
         case 'function': {
-          const result = evaluateExpression(rule.expression, inputValue, step)
+          const result = evaluateExpression(rule.expression, inputValue, step, requireEveryEvidence)
           return boolean(result.value) ? { ...base, status: 'pass', location: result.location } : {
             ...base, status: 'fail', location: result.location, expected: 'true', observed: 'false',
           }
@@ -502,8 +505,9 @@ export function evaluateDeliveryDraft(
   draft: DeliveryDraft,
   context: DeliveryValidationContext,
   snapshots: Record<string, DeliverySnapshot>,
+  options?: { requireEveryEvidence?: boolean },
 ): { status: DeliveryStatus; checks: DeliveryCheck[] } {
-  const checks = evaluateRules(draft.rules, context, snapshots)
+  const checks = evaluateRules(draft.rules, context, snapshots, options?.requireEveryEvidence)
   const covered = new Set(checks.map(check => check.requirementId))
   for (const requirement of context.requirements) {
     if (!covered.has(requirement.id)) checks.push({

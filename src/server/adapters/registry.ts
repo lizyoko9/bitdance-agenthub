@@ -15,6 +15,11 @@ import type { AgentPlatformAdapter } from './types'
 class AgentRegistry {
   private adapters = new Map<AdapterName, AgentPlatformAdapter>()
 
+  // A replacement adapter may have its own request or tool budget.
+  usesDefaultCustom(): boolean {
+    return this.adapters.get('custom') === defaultCustom
+  }
+
   register(adapter: AgentPlatformAdapter): void {
     this.adapters.set(adapter.name, adapter)
   }
@@ -30,10 +35,12 @@ class AgentRegistry {
   }
 }
 
+const defaultCustom = new CustomAgentAdapter()
+
 function buildRegistry(): AgentRegistry {
   const reg = new AgentRegistry()
   reg.register(new MockAdapter())
-  reg.register(new CustomAgentAdapter())
+  reg.register(defaultCustom)
   reg.register(new ClaudeCodeAdapter())
   reg.register(new CodexAdapter())
   return reg

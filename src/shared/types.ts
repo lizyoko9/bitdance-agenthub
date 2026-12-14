@@ -4,7 +4,7 @@
  */
 
 import type { DeliveryRunAcceptance } from './delivery-validation'
-import type { FileDeliveryCheck } from './file-delivery-check'
+import type { FileDeliveryAdvisory, FileDeliveryCheck } from './file-delivery-check'
 
 // ─── MessagePart 联合类型 ─────────────────────────────────
 export type MessagePart =
@@ -17,7 +17,7 @@ export type MessagePart =
   | { type: 'deploy_status'; deployment: DeployStatusRecord }
   | { type: 'deploy_candidates'; candidates: DeployCandidateRecord[] }
   | { type: 'delivery_acceptance'; acceptance: DeliveryRunAcceptance }
-  | { type: 'file_delivery_checks'; checks: FileDeliveryCheck[] }
+  | { type: 'file_delivery_checks'; checks: FileDeliveryCheck[]; advisory?: FileDeliveryAdvisory }
   | {
       type: 'image_attachment'
       attachmentId: string

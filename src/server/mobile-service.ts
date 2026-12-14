@@ -13,6 +13,7 @@ import {
 } from '@/server/conversation-service'
 import { pendingQuestions } from '@/server/pending-questions'
 import { pendingWrites } from '@/server/pending-writes'
+import { BASIC_FILE_STATUSES, fileDeliveryAdvisoryMarkdown } from '@/shared/file-delivery-check'
 import type {
   ArtifactContent,
   ArtifactType,
@@ -379,9 +380,9 @@ function toMobileMessagePart(part: MessagePart): MobileMessagePart {
       const requirements = { pass: '满足', fail: '不满足', unverified: '未验证' }
       return {
         type: 'text',
-        content: ['交付文件检查', ...part.checks.flatMap((check) => {
+        content: [part.advisory ? '交付文件基础检查' : '交付文件检查', ...part.checks.flatMap((check) => {
           const { evidence, formatStatus, status } = check
-          const labels = evidence?.intent === 'verify' ? verification : evidence ? delivery : format
+          const labels = part.advisory ? BASIC_FILE_STATUSES : evidence?.intent === 'verify' ? verification : evidence ? delivery : format
           return [
             [check.path, labels[status], evidence && changes[evidence.change], check.reason].filter(Boolean).join(' · '),
             ...(evidence?.write === 'verified' ? ['本轮写入已核实'] : []),
@@ -392,7 +393,7 @@ function toMobileMessagePart(part: MessagePart): MobileMessagePart {
               observed != null ? `实际 ${observed}` : undefined, reason,
             ].filter(Boolean).join(' · ')),
           ]
-        })].join('\n'),
+        }), ...(part.advisory ? ['', fileDeliveryAdvisoryMarkdown(part.advisory)] : [])].join('\n'),
       }
     }
     case 'image_attachment':

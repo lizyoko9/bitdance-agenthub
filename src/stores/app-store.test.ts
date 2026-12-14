@@ -72,6 +72,19 @@ function historyPage(messages: MessageRow[], fields: Partial<MessageHistoryPage>
 describe('bounded message history', () => {
   beforeEach(resetStore)
 
+  it('refreshes an otherwise identical file receipt when only its source checks change', () => {
+    const store = useAppStore.getState()
+    const receipt: MessageRow = { ...agentMessage('receipt', 'run', 1), role: 'system', agentId: null,
+      parts: [{ type: 'file_delivery_checks', checks: [] }] }
+    const checked: MessageRow = { ...receipt, parts: [{ type: 'file_delivery_checks', checks: [],
+      advisory: { origin: 'agent', status: 'unverified', checks: [], reason: '来源发生变化。' } }] }
+    store.setMessagesForConversation('conv_1', [receipt])
+    store.setMessagesForConversation('conv_1', [checked])
+    expect(useAppStore.getState().messages.receipt.parts).toEqual(checked.parts)
+    store.setMessagesForConversation('conv_1', [receipt])
+    expect(useAppStore.getState().messages.receipt.parts).toEqual(receipt.parts)
+  })
+
   it('evicts settled rows and metadata for the least recent inactive room while preserving local and live work', () => {
     const store = useAppStore.getState()
     for (const [index, conversationId] of ['conv_1', 'conv_2', 'conv_3', 'conv_4'].entries()) {

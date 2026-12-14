@@ -31,6 +31,7 @@ export interface FileDeliveryBaseline {
 export interface FileDeliveryAssessment {
   checks: FileDeliveryCheck[]
   root?: DeliveryWorkspaceIdentity
+  snapshotsByPath?: ReadonlyMap<string, DeliverySnapshot>
 }
 
 function validationInputs(plan: FileDeliveryPlan) {
@@ -165,6 +166,7 @@ export async function checkFileDelivery(
   baseline: FileDeliveryBaseline | undefined,
   writes: ReadonlyMap<string, string>,
   signal: AbortSignal,
+  retainSnapshots = false,
 ): Promise<FileDeliveryAssessment> {
   signal.throwIfAborted()
   if (plan.targets.length === 0) return { checks: [] }
@@ -194,5 +196,5 @@ export async function checkFileDelivery(
     if (digest) writesByPath.set(target.path, digest)
   }
   const checks = evaluateFileDeliverySnapshots(plan, snapshotsByPath, baseline?.root && root ? baseline.files : undefined, writesByPath)
-  return { root, checks }
+  return { root, checks, ...(retainSnapshots ? { snapshotsByPath } : {}) }
 }

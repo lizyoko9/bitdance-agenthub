@@ -19,6 +19,11 @@ export interface FileDeliveryPlan {
   requirements: readonly FileDeliveryRequirement[]
 }
 
+export interface DeliverySource {
+  origin: 'user' | 'agent'
+  sourcePath?: string
+}
+
 const MAX_REQUEST_LENGTH = 8192
 const MAX_REQUIREMENTS = 32
 const MAX_LABEL_LENGTH = 180
@@ -241,4 +246,51 @@ export function selectFileDeliveryPlan(text: string): FileDeliveryPlan | undefin
 
 export function selectFileDeliveryTargets(text: string): readonly FileDeliveryTarget[] {
   return selectFileDeliveryPlan(text)?.targets ?? []
+}
+
+const sourcePrefix = /^(?:(?:请(?:帮我)?\s*)?(?:根据|依据|按照?|参考)\s*|(?:please\s+)?(?:based on|according to)\s+)/iu
+const sourceRead = /^(?:请)?先(?:阅读|读取|查看)(?:工作区中?的?)?\s*/u
+const sourceQualifier = /^\s*(?:中?的?(?:交付)?(?:要求|规则|记录|说明|数据))?\s*[，,]?\s*/u
+const codeBlock = /(?:^|\n)(?: {4}| *\t| *(?:\x60{3,}|~{3,}))/u
+
+function readSourceClause(text: string) {
+  const prefix = sourcePrefix.exec(text) ?? sourceRead.exec(text)
+  if (!prefix) return
+  const list = readTargetList(text.slice(prefix[0].length))
+  if (!list || list.targets.some(target => target.format === 'json')) return
+  let rest = list.rest.replace(sourceQualifier, '')
+  if (sourceRead.test(text)) {
+    const follow = /^(?:并)?(?:根据|依据|按照?)其中/u.exec(rest)
+    if (!follow) return
+    rest = rest.slice(follow[0].length).replace(sourceQualifier, '')
+  } else if (rest && !/^(?:[。；;]|请|更新|生成|创建|修改|输出|交付|写入|检查|核对|验证|执行|完成|写文件|(?:update|modify|write|create|generate|verify|check)\b)/iu.test(rest)) return
+  return { paths: list.targets.map(item => item.path), rest }
+}
+
+// Interpret the source directive only at the ordinary chat boundary, never for formal or isolated tasks.
+export function selectOrdinaryDelivery(text: string, systemPrompt: string): {
+  plan: FileDeliveryPlan
+  directPlan?: FileDeliveryPlan
+  source?: DeliverySource
+} | undefined {
+  if (text.length > MAX_REQUEST_LENGTH || chatOnly.test(text)) return
+  const directPlan = selectFileDeliveryPlan(text)
+  const first = codeBlock.test(text) ? undefined : readSourceClause(text.trimStart())
+  const plan = directPlan ?? (first && selectFileDeliveryPlan(first.rest))
+  if (!plan) return
+  const sources = new Set<string>()
+  let origin: DeliverySource['origin'] = 'agent'
+  for (const [kind, instructions] of [['user', text], ['agent', systemPrompt]] as const) {
+    if (codeBlock.test(instructions)) continue
+    for (const clause of instructions.split(/[。；;\r\n]/u)) {
+      const parsed = readSourceClause(clause.trim())
+      if (!parsed) continue
+      if (kind === 'user') origin = 'user'
+      for (const file of parsed.paths) sources.add(file)
+    }
+  }
+  if (!sources.size) return directPlan && { plan: directPlan, directPlan }
+  const [file] = sources
+  const eligible = sources.size === 1 && !plan.targets.some(target => target.path.toLowerCase() === file.toLowerCase())
+  return { plan, directPlan, source: { origin, sourcePath: eligible ? file : undefined } }
 }

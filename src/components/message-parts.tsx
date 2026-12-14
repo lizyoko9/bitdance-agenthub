@@ -13,6 +13,7 @@ import { artifactPreviewPath } from '@/lib/artifact-preview'
 import { deployConversationArtifact, fetchArtifact } from '@/lib/api'
 import { getToolDisplayName, isBashToolName } from '@/lib/tool-display'
 import { cn } from '@/lib/utils'
+import { BASIC_FILE_STATUSES, summarizeFileDeliveryAdvisory, type FileDeliveryAdvisory } from '@/shared/file-delivery-check'
 import type { MessagePart } from '@/shared/types'
 import { useAppStore } from '@/stores/app-store'
 
@@ -107,7 +108,7 @@ function PartRenderer({
     case 'delivery_acceptance':
       return <DeliveryAcceptancePart acceptance={part.acceptance} />
     case 'file_delivery_checks':
-      return <FileDeliveryChecksPart checks={part.checks} />
+      return <FileDeliveryChecksPart {...part} />
     case 'image_attachment':
     case 'file_attachment':
       return (
@@ -147,18 +148,16 @@ const FILE_CHANGES = {
   not_required: '核查现有文件',
 }
 
-function FileDeliveryChecksPart({ checks }: {
-  checks: Extract<MessagePart, { type: 'file_delivery_checks' }>['checks']
-}) {
+function FileDeliveryChecksPart({ checks, advisory }: Extract<MessagePart, { type: 'file_delivery_checks' }>) {
   return (
     <section aria-label="交付文件检查" className="space-y-1.5 text-sm">
-      <p className="font-medium">交付文件检查</p>
+      <p className="font-medium">{advisory ? '交付文件基础检查' : '交付文件检查'}</p>
       <ul className="space-y-1.5">
         {checks.map((check) => {
           const { evidence, formatStatus, requirements, status } = check
           const issues = requirements?.filter((requirement) => requirement.status !== 'pass') ?? []
           const passed = (requirements?.length ?? 0) - issues.length
-          const labels = evidence?.intent === 'verify'
+          const labels = advisory ? BASIC_FILE_STATUSES : evidence?.intent === 'verify'
             ? FILE_VERIFICATION_STATUSES
             : evidence ? FILE_DELIVERY_STATUSES : FILE_FORMAT_STATUSES
           return (
@@ -202,6 +201,28 @@ function FileDeliveryChecksPart({ checks }: {
           )
         })}
       </ul>
+      {advisory && <FileDeliveryAdvisoryPart advisory={advisory} />}
+    </section>
+  )
+}
+
+function FileDeliveryAdvisoryPart({ advisory }: { advisory: FileDeliveryAdvisory }) {
+  const { status, source, summary, rows } = summarizeFileDeliveryAdvisory(advisory)
+  const provenance = [advisory.sourceSha256, advisory.modelId, advisory.generatorRunId].filter(Boolean).join(' · ')
+  return (
+    <section aria-label="来源辅助检查" className="space-y-1 break-words border-t pt-2 text-xs">
+      <p className={cn('font-medium', status === 'fail' && 'text-destructive')}>辅助检查 · {summary}</p>
+      <p className="break-all text-muted-foreground" title={provenance || undefined}>{source}</p>
+      {advisory.reason && <p>{advisory.reason}</p>}
+      {rows.length > 0 && (
+        <ul className="space-y-1">
+          {rows.map((row, index) => (
+            <li key={index} title={row.ruleId} className={cn(
+              row.status === 'fail' && 'text-destructive', row.status === 'pass' && 'text-muted-foreground',
+            )}>{row.text}</li>
+          ))}
+        </ul>
+      )}
     </section>
   )
 }
