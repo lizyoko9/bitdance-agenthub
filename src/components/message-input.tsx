@@ -8,6 +8,7 @@ import {
   CircleHelp,
   Download,
   Paperclip,
+  PencilLine,
   Rocket,
   Send,
   Settings,
@@ -48,11 +49,11 @@ import {
   uploadAttachment as uploadAttachmentAPI,
 } from '@/lib/api'
 import { getToolDisplayName } from '@/lib/tool-display'
-import { emitUiCommand } from '@/lib/ui-command-events'
+import { emitUiCommand, subscribeUiCommand } from '@/lib/ui-command-events'
 import { cn } from '@/lib/utils'
 import { fileDeliveryAdvisoryMarkdown } from '@/shared/file-delivery-check'
 import { canEditIsolatedProject } from '@/shared/isolated-workspace'
-import { useAppStore, usePendingAttachments, usePendingPlanReviewForConversation, useTopLevelRunningRuns } from '@/stores/app-store'
+import { selectPendingPlanReview, useAppStore, usePendingAttachments, usePendingPlanReviewForConversation, useTopLevelRunningRuns } from '@/stores/app-store'
 
 interface MentionTrigger {
   start: number // textarea 中 @ 字符的 index
@@ -270,7 +271,8 @@ function safeFileName(value: string): string {
 }
 
 export function MessageInput({ conversationId }: { conversationId: string }) {
-  const [content, setContent] = useState('')
+  const [messageDraft, setContent] = useState('')
+  const [revision, setRevision] = useState<{ planId: string; text: string; failed?: boolean } | null>(null)
   const [mentionedIds, setMentionedIds] = useState<string[]>([])
   const [trigger, setTrigger] = useState<MentionTrigger | null>(null)
   const [highlight, setHighlight] = useState(0)
@@ -298,8 +300,19 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
   const runningRuns = useTopLevelRunningRuns(conversationId)
   const isRunning = runningRuns.length > 0
   // 计划待审批时，输入框改作「对计划提修改意见」用——即使 orchestrator run 仍在 running 也放开
-  const planReview = usePendingPlanReviewForConversation(conversationId)
+  const planReview = usePendingPlanReviewForConversation(conversationId, revision?.planId)
+  // 修改意见只属于这份待审计划，不得随换计划、批准或拒绝变成普通聊天消息。
+  const editing = revision && revision.planId === planReview?.planId ? revision : null
+  const content = planReview ? editing?.text ?? '' : messageDraft
   const composerLocked = isRunning && !planReview
+  useEffect(() => subscribeUiCommand(command => {
+    if (typeof command !== 'object' || command.type !== 'revise-plan' || command.conversationId !== conversationId) return
+    const { planId } = command
+    if (selectPendingPlanReview(useAppStore.getState(), conversationId, planId)?.planId !== planId) return
+    setRevision(previous => previous?.planId === planId ? previous : { planId, text: '' })
+    textareaRef.current?.focus({ preventScroll: true })
+    textareaRef.current?.scrollIntoView({ block: 'nearest' })
+  }), [conversationId])
   const pending = usePendingAttachments(conversationId)
   const addPendingAttachment = useAppStore((s) => s.addPendingAttachment)
   const removePendingAttachment = useAppStore((s) => s.removePendingAttachment)
@@ -421,6 +434,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
   // 切换会话清空 state（pending 由 store 自己分桶，不需要在这里清）
   useEffect(() => {
     setContent('')
+    setRevision(null)
     setMentionedIds([])
     setTrigger(null)
     setSlashTrigger(null)
@@ -478,6 +492,10 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
 
   const handleChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value
+    if (planReview) {
+      setRevision({ planId: planReview.planId, text: value })
+      return
+    }
     setContent(value)
     if (isolatedRequest?.conversationId === conversationId && isolatedRequest.error) setIsolatedRequest(null)
     updateInputTriggers(value, e.target.selectionStart)
@@ -485,6 +503,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
 
   // 光标移动（鼠标点击 / 方向键）也要重新判断
   const handleSelect = () => {
+    if (planReview) return
     const cursor = textareaRef.current?.selectionStart ?? 0
     updateInputTriggers(content, cursor)
   }
@@ -666,7 +685,8 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashTrigger && filteredSlashCommands.length > 0) {
+    if (e.nativeEvent.isComposing) return
+    if (!planReview && slashTrigger && filteredSlashCommands.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         setSlashHighlight((i) => (i + 1) % filteredSlashCommands.length)
@@ -692,7 +712,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       }
     }
     // 在 popup 打开时，方向键/Enter/Esc 走 popup
-    if (trigger && filtered.length > 0) {
+    if (!planReview && trigger && filtered.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault()
         setHighlight((i) => (i + 1) % filtered.length)
@@ -730,12 +750,14 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
     // 反馈会由服务端落库 + 广播成一条 user 消息回显到对话。
     if (planReview) {
       if (!text || sending) return
-      setContent('')
+      const { planId } = planReview
+      if (selectPendingPlanReview(useAppStore.getState(), conversationId, planId)?.planId !== planId) return
       setSending(true)
       try {
-        await reviseDispatchPlan(conversationId, planReview.planId, text)
-      } catch (err) {
-        console.error('[MessageInput] revise plan failed', err)
+        await reviseDispatchPlan(conversationId, planId, text)
+        setRevision(previous => previous?.planId === planId ? null : previous)
+      } catch {
+        setRevision(previous => previous?.planId === planId ? { ...previous, failed: true } : previous)
       } finally {
         setSending(false)
       }
@@ -975,14 +997,14 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
       />
 
       <SlashCommandMenu
-        commands={slashTrigger ? filteredSlashCommands : []}
+        commands={!planReview && slashTrigger ? filteredSlashCommands : []}
         highlightedIndex={slashHighlight}
         onHighlight={setSlashHighlight}
         onSelect={(command) => void executeSlashCommand(command)}
       />
 
       {/* @ Mention popup */}
-      {trigger && filtered.length > 0 && (
+      {!planReview && trigger && filtered.length > 0 && (
         <div className="absolute bottom-full left-3 right-3 mb-2 max-h-60 overflow-y-auto rounded-md border bg-popover p-1 shadow-md">
           <div className="px-2 py-1 text-[10px] text-muted-foreground">
             选择 Agent · ↑↓ 切换 · Enter 确认 · Esc 取消
@@ -1016,17 +1038,30 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
         <p role="alert" className="mb-1.5 break-words text-xs text-destructive">{isolatedRequest.error}</p>
       )}
 
+      {editing && (
+        <div id="plan-revision-hint" role="status" className="mb-2 flex items-start gap-2 rounded-lg bg-primary/5 px-3 py-2 text-sm">
+          <PencilLine className="mt-0.5 size-4 shrink-0 text-primary" />
+          <span>
+            <strong className="mr-2 font-medium text-primary">修改计划</strong>
+            在下方输入修改意见，发送后会生成新计划，等你确认后再执行。
+          </span>
+        </div>
+      )}
+      {editing?.failed && (
+        <p role="alert" className="mb-2 text-sm text-destructive">修改意见未发送成功，内容已保留，请重试。</p>
+      )}
       <div className="flex items-center gap-2">
         <Textarea
           ref={textareaRef}
           data-testid="composer-input"
+          aria-describedby={editing ? 'plan-revision-hint' : undefined}
           value={content}
           onChange={handleChange}
           onSelect={handleSelect}
           onKeyDown={handleKeyDown}
           placeholder={
             planReview
-              ? '对计划提修改意见，或点上方执行/拒绝…'
+              ? editing ? '例如，先完成后端测试，再开始做前端…' : '计划待确认，可直接输入修改意见…'
               : isRunning
                 ? '当前有 Agent 正在响应…'
                 : isGroup
@@ -1034,7 +1069,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
                   : '输入消息，Enter 发送，Shift+Enter 换行'
           }
           className="min-h-[44px] max-h-40 resize-none"
-          disabled={composerLocked || (sending && isolatedRequest?.conversationId === conversationId)}
+          disabled={composerLocked || (sending && (!!planReview || isolatedRequest?.conversationId === conversationId))}
         />
 
         {/* 文件上传 */}
@@ -1049,7 +1084,7 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
           }}
         />
         {/* 辅助按钮组（紧贴）—— 让 Paperclip + 审批模式视觉成一组，与右侧主操作按钮 send 区分 */}
-        <div className="flex items-center">
+        <div className={planReview ? 'hidden' : 'flex items-center'}>
           <Button
             type="button"
             size="icon"
@@ -1113,9 +1148,10 @@ export function MessageInput({ conversationId }: { conversationId: string }) {
         ) : (
           <Button
             onClick={() => void submit()}
-            disabled={(!content.trim() && pending.length === 0) || sending}
+            disabled={(!content.trim() && (!!planReview || pending.length === 0)) || sending}
             size="icon"
-            title="发送 (Enter)"
+            title={planReview ? '提交修改意见 (Enter)' : '发送 (Enter)'}
+            aria-label={planReview ? '提交修改意见' : '发送'}
             data-testid="composer-send"
           >
             <Send className="size-4" />

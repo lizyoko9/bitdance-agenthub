@@ -8,7 +8,7 @@ import { encodeMessageHistoryCursor, type MessageHistoryPage } from '@/shared/me
 import type { DispatchPlanItem } from '@/shared/types'
 
 import {
-  selectDetachedRecoveredPlan, selectDispatchForMessage, useAppStore, usePendingPlanReviewForConversation,
+  selectDetachedRecoveredPlan, selectDispatchForMessage, selectPendingPlanReview, useAppStore, usePendingPlanReviewForConversation,
 } from './app-store'
 
 const PLAN: DispatchPlanItem[] = [
@@ -206,6 +206,19 @@ describe('app-store dispatch plan binding', () => {
   const start = (childRunId: string, timestamp: number) =>
     useAppStore.getState().applyEvent({ ...child, type: 'dispatch.start', childRunId, timestamp })
 
+  it('selects the clicked pending plan only in its own conversation', () => {
+    const store = useAppStore.getState()
+    store.setPendingDispatchPlansForConversation(base.conversationId, [
+      pending, { ...pending, runId: 'run_other', id: 'pdp_2' },
+    ])
+    const state = useAppStore.getState()
+    expect(selectPendingPlanReview(state, base.conversationId)?.planId).toBe(pending.id)
+    expect(selectPendingPlanReview(state, base.conversationId, 'pdp_2')?.runId).toBe('run_other')
+    expect(selectPendingPlanReview(state, 'other', 'pdp_2')).toBeNull()
+    store.setPendingDispatchPlansForConversation(base.conversationId, [pending])
+    expect(selectPendingPlanReview(useAppStore.getState(), base.conversationId, 'pdp_2')?.planId).toBe(pending.id)
+  })
+
   function renderCard() {
     const initial = useAppStore.getInitialState()
     const saved = { ...initial }
@@ -285,7 +298,7 @@ describe('app-store dispatch plan binding', () => {
       conversationId: base.conversationId, agentId: child.agentId, runId: 'a', id: 'question', questions: [], createdAt: 3,
     }])
     expect(renderCard()).toContain('等待你回答问题')
-    expect(renderCard()).toContain('等待 task_frontend 完成')
+    expect(renderCard()).toContain('等待第 1 项完成')
     start('b', 4)
     expect(renderCard()).not.toContain('等待你回答问题')
     store.resetForStreamResync()

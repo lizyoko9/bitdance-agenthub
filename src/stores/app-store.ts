@@ -1525,19 +1525,25 @@ export const useTopLevelRunningRuns = (conversationId: string) =>
     }),
   )
 
-/** 该会话是否有待审批的 Orchestrator 计划。返回 { planId, runId } 供对话式修改路由。 */
-export const usePendingPlanReviewForConversation = (conversationId: string) =>
-  useAppStore(
-    useShallow((s): { planId: string; runId: string } | null => {
-      for (const d of Object.values(s.dispatchesByRunId)) {
-        if (d.reviewStatus === 'pending' && d.pendingPlanId &&
-          (d.conversationId === conversationId || (!d.conversationId && s.runsByConv[conversationId]?.[d.runId]))) {
-          return { planId: d.pendingPlanId, runId: d.runId }
-        }
-      }
-      return null
-    }),
-  )
+/** 直接输入默认修订首份待审计划。点击卡片时优先选择该卡片对应的审批 ID。 */
+export function selectPendingPlanReview(
+  s: Pick<AppState, 'dispatchesByRunId' | 'runsByConv'>,
+  conversationId: string,
+  preferredId?: string,
+) {
+  let first: { planId: string; runId: string } | null = null
+  for (const d of Object.values(s.dispatchesByRunId)) {
+    if (d.reviewStatus !== 'pending' || !d.pendingPlanId) continue
+    if (d.conversationId ? d.conversationId !== conversationId : !s.runsByConv[conversationId]?.[d.runId]) continue
+    const review = { planId: d.pendingPlanId, runId: d.runId }
+    if (!preferredId || review.planId === preferredId) return review
+    first ??= review
+  }
+  return first
+}
+
+export const usePendingPlanReviewForConversation = (conversationId: string, preferredId?: string) =>
+  useAppStore(useShallow(s => selectPendingPlanReview(s, conversationId, preferredId)))
 
 export function selectDispatchForMessage(
   state: Pick<AppState, 'dispatchesByRunId'>,

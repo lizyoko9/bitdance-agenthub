@@ -1,6 +1,6 @@
 'use client'
 
-import { Ban, Check, CheckCircle2, Circle, Loader2, Network, X, XCircle } from 'lucide-react'
+import { Ban, Check, CheckCircle2, ChevronDown, Circle, Loader2, Network, PencilLine, X, XCircle } from 'lucide-react'
 import { useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -9,10 +9,11 @@ import { AgentAvatar } from '@/components/agent-avatar'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { approvePendingDispatchPlan, rejectPendingDispatchPlan } from '@/lib/api'
+import { emitUiCommand } from '@/lib/ui-command-events'
 import { cn } from '@/lib/utils'
+import type { DispatchExpectedOutput, DispatchPlanItem, DispatchTaskStatus } from '@/shared/types'
 import type { DispatchState } from '@/stores/app-store'
 import { useAppStore, usePendingQuestions } from '@/stores/app-store'
-import type { DispatchTaskStatus } from '@/shared/types'
 
 interface DispatchPlanCardProps {
   conversationId: string
@@ -71,18 +72,21 @@ function DispatchPlanReviewCard({
   }
 
   return (
-    <Card className="overflow-hidden border-amber-300/70 bg-amber-50/50 animate-in fade-in slide-in-from-top-2 duration-300 dark:border-amber-900/50 dark:bg-amber-950/15">
+    <Card className="min-w-0 bg-amber-50/50 py-0 ring-amber-300/70 dark:bg-amber-950/15 dark:ring-amber-900/50">
       <div className="space-y-3 p-3">
-        <div className="flex items-center gap-2">
-          <Network className="size-4 text-amber-600" />
-          <div className="text-sm font-medium">计划待确认 · {dispatch.plan.length} 项</div>
-          <div className="ml-auto flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <Network className="size-4 text-amber-600" />
+            计划待确认 · {dispatch.plan.length} 项
+          </div>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
             <Button
+              type="button"
               size="sm"
               variant="ghost"
               onClick={() => void handleReject()}
               disabled={!!busy}
-              className="h-7 px-2 text-rose-600 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/30"
+              className="h-9 px-2 text-rose-600 hover:bg-rose-50 hover:text-rose-700 sm:h-8 dark:hover:bg-rose-950/30"
             >
               {busy === 'reject' ? (
                 <Loader2 className="size-3.5 animate-spin" />
@@ -92,10 +96,22 @@ function DispatchPlanReviewCard({
               拒绝
             </Button>
             <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => emitUiCommand({ type: 'revise-plan', conversationId, planId: pendingPlanId })}
+              disabled={!!busy}
+              className="h-9 px-2 sm:h-8"
+            >
+              <PencilLine aria-hidden="true" className="size-3.5" />
+              修改计划
+            </Button>
+            <Button
+              type="button"
               size="sm"
               onClick={() => void handleApprove()}
               disabled={!!busy}
-              className="h-7 bg-[#3370FF] px-2 text-white hover:bg-[#2860e5]"
+              className="h-9 px-2 sm:h-8"
             >
               {busy === 'approve' ? (
                 <Loader2 className="size-3.5 animate-spin" />
@@ -114,33 +130,57 @@ function DispatchPlanReviewCard({
         )}
 
         {error && (
-          <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-xs text-destructive">
+          <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-xs wrap-anywhere text-destructive">
             {error}
           </div>
         )}
 
         <PlanTaskList dispatch={dispatch} />
-
-        <div className="text-[11px] leading-5 text-muted-foreground">
-          想改计划？在下方对话框直接说，例如「把 t2 改成依赖 t1」「设计任务交给后端 agent」——Orchestrator
-          会据此重排，再给你确认。
-        </div>
       </div>
     </Card>
   )
 }
 
-/** 计划任务行列表（只读展示，审批卡与执行卡共用）。 */
+const STATUS_LABELS: Record<DispatchTaskStatus, string> = {
+  pending: '待执行', running: '执行中', complete: '已完成',
+  aborted: '已中止', skipped: '已跳过', failed: '失败',
+}
+const TASK_LABELS = {
+  code: '开发', test: '测试', review: '审查', design: '设计', doc: '文档', analysis: '分析',
+}
+const OUTPUT_LABELS = {
+  web_app: '网页应用', document: '文档', diagram: '图表', image: '图片', ppt: '演示文稿', project: '项目文件',
+}
+
+function outputName(output: DispatchExpectedOutput) {
+  const label = OUTPUT_LABELS[output.type]
+  const description = output.description?.trim()
+  if (!description || description === label || description === 'Workspace project files written by this code task') {
+    return label
+  }
+  return `${description}（${label}）`
+}
+
+function taskPreview(task: string) {
+  const text = task.trim().replace(/^#+\s+/, '').replace(/\*\*|\x60/g, '').replace(/\s+/g, ' ')
+  const chars = Array.from(text.slice(0, 160))
+  return chars.length > 76 ? chars.slice(0, 76).join('') + '…' : text
+}
+
 function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
   const agents = useAppStore((s) => s.agents)
   const questions = usePendingQuestions(dispatch.conversationId ?? null)
+  const reviewing = dispatch.reviewStatus === 'pending'
+  const tasks = new Map(dispatch.plan.map((task, index) => {
+    const name = agents[task.agentId]?.name
+    return [task.id, { task, label: `第 ${index + 1} 项${name ? `（${name}）` : ''}` }]
+  }))
+  const taskLabel = (id: string) => tasks.get(id)?.label ?? '上轮任务'
+
   return (
-    <div className="space-y-1.5">
-      {dispatch.plan.map((task, idx) => {
-        const status =
-          dispatch.reviewStatus === 'rejected'
-            ? 'skipped'
-            : (dispatch.taskStatus[task.id] ?? 'pending')
+    <div className="space-y-2">
+      {dispatch.plan.map((task, index) => {
+        const status = dispatch.reviewStatus === 'rejected' ? 'skipped' : dispatch.taskStatus[task.id] ?? 'pending'
         const agent = agents[task.agentId]
         const attempts = dispatch.taskAttempts?.[task.id] ?? 0
         const waiting = status === 'running' && questions.some(q => q.runId === dispatch.childRunIds[task.id])
@@ -148,126 +188,119 @@ function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
           ? task.dependsOn?.filter(id => dispatch.taskStatus[id] === 'running' || dispatch.taskStatus[id] === 'pending')
           : undefined
         const reason = waiting ? '等待你回答问题' : dispatch.taskReasons?.[task.id] ??
-          (blockedBy?.length ? `等待 ${blockedBy.join('、')} 完成` : undefined)
-        const working = status === 'running' && !reason
-        const inputRefs = task.inputs?.map((input) => `${input.fromTaskId}.${input.outputId}`) ?? []
-        const outputRefs =
-          task.expectedOutputs?.map((output) => `${output.id}:${output.type}`) ?? []
-        const criteriaCount = task.acceptanceCriteria?.length ?? 0
+          (blockedBy?.length ? `等待${blockedBy.map(taskLabel).join('、')}完成` : undefined)
+        const active = status === 'running' && !reason
+        const inputs = task.inputs?.map(input => {
+          const output = tasks.get(input.fromTaskId)?.task.expectedOutputs?.find(item => item.id === input.outputId)
+          const source = `${taskLabel(input.fromTaskId)}提供的${output ? outputName(output) : '交付物'}`
+          return `${source}${input.description ? `，${input.description}` : ''}${input.required === false ? '（可选）' : ''}`
+        })
         return (
-          <div
+          <details
             key={task.id}
-            style={{ animationDelay: `${idx * 60}ms` }}
             className={cn(
-              'flex items-start gap-2 rounded-md border bg-card px-2 py-1.5 text-xs',
-              'animate-in fade-in slide-in-from-left-2 fill-mode-both duration-300',
-              'transition-[border-color,box-shadow,background-color] duration-300',
-              (working || waiting) &&
-                'border-amber-300 bg-amber-50/40 ring-2 ring-amber-200/60 dark:bg-amber-950/20',
-              status === 'complete' && 'border-emerald-200 dark:border-emerald-900/40',
-              status === 'failed' && 'border-red-300',
-              status === 'aborted' && 'border-zinc-300 bg-zinc-50/50 dark:border-zinc-700',
-              status === 'skipped' && 'border-zinc-200 bg-muted/40 dark:border-zinc-800',
+              'group/task min-w-0 rounded-lg border bg-card text-xs leading-5 wrap-anywhere',
+              (active || waiting) && 'border-amber-300 dark:border-amber-800',
+              status === 'failed' && 'border-red-300 dark:border-red-900',
             )}
           >
-            <StatusIcon status={status === 'running' && !working ? 'pending' : status} />
-            {agent ? (
-              <AgentAvatar
-                agent={agent}
-                size="xs"
-                className={cn(
-                  'transition-transform',
-                  working && 'scale-110 ring-2 ring-amber-300 ring-offset-1',
-                )}
-              />
-            ) : (
-              <div className="size-5 shrink-0 rounded-full bg-muted" />
-            )}
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-medium">{agent?.name ?? task.agentId}</span>
-                <span className="font-mono text-[10px] text-muted-foreground">{task.id}</span>
-                {task.dependsOn && task.dependsOn.length > 0 && (
-                  <span className="text-[10px] text-muted-foreground">
-                    → {task.dependsOn.join(', ')}
-                  </span>
-                )}
-                {attempts > 0 && (
-                  <span className="text-[10px] text-muted-foreground">第 {attempts} 次尝试</span>
-                )}
-                {working && <TypingDots />}
-              </div>
-              <PlanTaskMarkdown>{task.task}</PlanTaskMarkdown>
+            <summary className="cursor-pointer list-none rounded-lg p-3 hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center gap-2">
+                {!reviewing && <StatusIcon status={status === 'running' && !active ? 'pending' : status} />}
+                {agent && <AgentAvatar agent={agent} size="xs" />}
+                <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2">
+                  <span className="font-medium">{agent?.name ?? `第 ${index + 1} 项`}</span>
+                  {agent && <span className="text-muted-foreground">第 {index + 1} 项</span>}
+                  {task.taskKind && <span className="text-muted-foreground">{TASK_LABELS[task.taskKind]}</span>}
+                  {!reviewing && !(status === 'running' && !active) && (
+                    <span className={status === 'failed' ? 'text-destructive' : 'text-muted-foreground'}>
+                      {STATUS_LABELS[status]}
+                    </span>
+                  )}
+                  {attempts > 0 && <span className="text-muted-foreground">第 {attempts} 次尝试</span>}
+                </span>
+                <span className="flex shrink-0 items-center gap-1 text-primary">
+                  <span className="group-open/task:hidden">展开</span>
+                  <span className="hidden group-open/task:inline">收起</span>
+                  <ChevronDown className="size-3.5 group-open/task:rotate-180" />
+                </span>
+              </span>
+              <span className="mt-1 block text-[13px] group-open/task:hidden">{taskPreview(task.task)}</span>
+              {!!task.dependsOn?.length && !blockedBy?.length && (
+                <span className="mt-1 block text-muted-foreground">依赖{task.dependsOn.map(taskLabel).join('、')}</span>
+              )}
+              {reviewing && !!task.requiredCommands?.length && (
+                <span className="mt-1 block text-amber-800 group-open/task:hidden dark:text-amber-200">
+                  含待执行命令，请展开核对
+                </span>
+              )}
               {reason && (
-                <p className={cn(
-                  'mt-1 text-[11px] leading-4 wrap-anywhere text-muted-foreground',
+                <span className={cn(
+                  'mt-1 block text-muted-foreground',
                   status === 'failed' && 'text-destructive',
                   waiting && 'text-amber-800 dark:text-amber-200',
-                )}>
-                  {reason}
-                </p>
+                )}>{reason}</span>
               )}
-              {(inputRefs.length > 0 || outputRefs.length > 0 || criteriaCount > 0) && (
-                <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-muted-foreground">
-                  {inputRefs.length > 0 && (
-                    <span className="rounded border bg-muted/40 px-1 py-0.5">
-                      in {inputRefs.join(', ')}
-                    </span>
-                  )}
-                  {outputRefs.length > 0 && (
-                    <span className="rounded border bg-muted/40 px-1 py-0.5">
-                      out {outputRefs.join(', ')}
-                    </span>
-                  )}
-                  {criteriaCount > 0 && (
-                    <span className="rounded border bg-muted/40 px-1 py-0.5">
-                      checks {criteriaCount}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
+            </summary>
+            <TaskDetails task={task} inputs={inputs} reviewing={reviewing} />
+          </details>
         )
       })}
     </div>
   )
 }
 
-function PlanTaskMarkdown({ children }: { children: string }) {
+function TaskDetails({ task, inputs, reviewing }: { task: DispatchPlanItem; inputs?: string[]; reviewing: boolean }) {
+  const outputs = task.expectedOutputs?.map(output =>
+    outputName(output) + (output.required === false ? '（可选）' : ''),
+  )
   return (
-    <div className="mt-0.5 line-clamp-2 text-muted-foreground">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          p: ({ children: node }) => <span>{node}</span>,
-          strong: ({ children: node }) => (
-            <strong className="font-semibold text-foreground/90">{node}</strong>
-          ),
-          em: ({ children: node }) => <em className="italic">{node}</em>,
-          code: ({ children: node }) => (
-            <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-foreground/80">
-              {node}
-            </code>
-          ),
-          a: ({ href, children: node }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary underline-offset-2 hover:underline"
-            >
-              {node}
-            </a>
-          ),
-          ul: ({ children: node }) => <span>{node}</span>,
-          ol: ({ children: node }) => <span>{node}</span>,
-          li: ({ children: node }) => <span>{node} </span>,
-          br: () => <span> </span>,
-        }}
-      >
-        {children}
-      </ReactMarkdown>
+    <div className="mx-3 space-y-3 border-t py-3 text-[13px]">
+      <div className="space-y-1.5 [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_li]:ml-5 [&_ol]:list-decimal [&_pre]:whitespace-pre-wrap [&_ul]:list-disc">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            img: ({ alt, src }) => <span>{alt}{typeof src === 'string' && `（${src}）`}</span>,
+            a: ({ href, children }) => href && /^https?:\/\//i.test(href)
+              ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline">{children}</a>
+              : <span>{children}</span>,
+            table: ({ children }) => <div className="overflow-x-auto"><table>{children}</table></div>,
+          }}
+        >
+          {task.task}
+        </ReactMarkdown>
+      </div>
+      <TaskItems label="所需材料" items={inputs} />
+      <TaskItems label="涉及路径" items={task.targetPaths} />
+      <TaskItems label="预期改动" items={task.expectedWorkspaceChanges} />
+      <TaskItems label="交付内容" items={outputs} />
+      <TaskItems label="验收要求" items={task.acceptanceCriteria} />
+      {!!task.requiredCommands?.length && (
+        <div className="space-y-1.5">
+          <h4 className="font-medium">{reviewing ? '待执行命令' : '验证命令'}</h4>
+          {task.requiredCommands.map((item, index) => (
+            <div key={index} className="rounded-md bg-muted px-2.5 py-2">
+              {item.description && <p>{item.description}</p>}
+              <code dir="ltr" className="block text-xs whitespace-pre-wrap">{item.command}</code>
+              {item.cwd && <p className="text-xs text-muted-foreground">运行目录 <code>{item.cwd}</code></p>}
+              {item.timeoutMs != null && <p className="text-xs text-muted-foreground">超时 {item.timeoutMs / 1000} 秒</p>}
+            </div>
+          ))}
+        </div>
+      )}
+      <TaskItems label="验收依据" items={task.requiredEvidence} />
+    </div>
+  )
+}
+
+function TaskItems({ label, items }: { label: string; items?: string[] }) {
+  if (!items?.length) return null
+  return (
+    <div>
+      <h4 className="mb-1 font-medium">{label}</h4>
+      <ul className="ml-4 list-disc space-y-1 marker:text-muted-foreground">
+        {items.map((item, index) => <li key={index} className="whitespace-pre-wrap">{item}</li>)}
+      </ul>
     </div>
   )
 }
@@ -290,7 +323,7 @@ function DispatchPlanReadOnlyCard({ dispatch }: { dispatch: DispatchState }) {
   return (
     <Card
       className={cn(
-        'overflow-hidden border-primary/20 bg-primary/5 animate-in fade-in slide-in-from-top-2 duration-300',
+        'min-w-0 bg-primary/5 py-0 ring-primary/20',
         rejected && 'border-zinc-300 bg-muted/40 dark:border-zinc-800',
       )}
     >
@@ -352,14 +385,4 @@ function StatusIcon({ status }: { status: DispatchTaskStatus }) {
     return <Ban className={cn(base, 'text-zinc-500 animate-in zoom-in-50 duration-300')} />
   }
   return <XCircle className={cn(base, 'text-red-600 animate-in zoom-in-50 duration-300')} />
-}
-
-function TypingDots() {
-  return (
-    <span className="ml-0.5 inline-flex items-center gap-0.5">
-      <span className="size-1 animate-bounce rounded-full bg-amber-500 [animation-delay:-0.3s]" />
-      <span className="size-1 animate-bounce rounded-full bg-amber-500 [animation-delay:-0.15s]" />
-      <span className="size-1 animate-bounce rounded-full bg-amber-500" />
-    </span>
-  )
 }

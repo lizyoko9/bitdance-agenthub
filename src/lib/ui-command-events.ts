@@ -1,6 +1,9 @@
 'use client'
 
-export type UiCommand = 'open-settings' | 'open-agents'
+export type UiCommand =
+  | 'open-settings'
+  | 'open-agents'
+  | { type: 'revise-plan'; conversationId: string; planId: string }
 
 const UI_COMMAND_EVENT = 'agenthub:ui-command'
 
