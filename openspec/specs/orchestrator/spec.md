@@ -126,6 +126,17 @@ Supervisor-required command verification MUST fail for failed tool-result metada
 - **WHEN** a previous attempt succeeded at a required command but the current attempt lacks a workspace or fails preparation
 - **THEN** the current attempt cannot use the earlier success to pass the gate.
 
+#### Scenario: An exploratory command failed in an earlier attempt
+- **WHEN** an earlier attempt recorded a nonzero exit for an ordinary command outside the declared or recognized verification checks
+- **THEN** the attempt keeps its failure record and the next attempt can reuse the workspace writes
+- **AND** the earlier ordinary exit does not veto the retry or supply positive evidence for it
+- **AND** current failures, unresolved verification failures, interruptions and unassignable failures still block completion.
+
+#### Scenario: A code task verifies the current workspace with Node's test runner
+- **WHEN** a fresh successful non-prepare command runs `node --test` directly or after a supported directory change
+- **THEN** the runnable check accepts it
+- **AND** printing the command or masking the test exit via a pipeline or fallback does not qualify as a direct Node test.
+
 
 ### Requirement: DAG scheduling SHALL react to individual task completion
 
