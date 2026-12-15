@@ -242,9 +242,10 @@ registerTool(
   'load_skill',
   {
     description:
-      'Load the full instructions of a Skill already equipped on this agent. Only skillIds listed in the injected Skills catalog can be loaded; use this to fetch a long method that was not inlined.',
+      'Load an equipped Skill from the catalog. For long methods request section="index" first, then pass a returned section ID to read that section. Omit section for the full method if needed.',
     inputSchema: {
       skillId: z.string(),
+      section: z.string().min(1).max(64).optional().describe('Use index or a section ID from this Skill’s current index.'),
     },
   },
   async (args) => callAgentHubTool('load_skill', args),

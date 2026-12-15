@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod/v4'
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (args: unknown) => Promise<unknown>>(),
@@ -7,8 +8,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
   McpServer: class {
-    registerTool(name: string, _config: unknown, handler: (args: unknown) => Promise<unknown>) {
-      mocks.handlers.set(name, handler)
+    registerTool(name: string, config: { inputSchema: z.ZodRawShape }, handler: (args: unknown) => Promise<unknown>) {
+      mocks.handlers.set(name, args => handler(z.object(config.inputSchema).parse(args)))
     }
     connect = mocks.connect
   },
@@ -28,10 +29,10 @@ describe('Codex AgentHub MCP result bridge', () => {
     vi.stubEnv('AGENTHUB_CONVERSATION_ID', 'fixture-conversation')
     vi.stubEnv('AGENTHUB_AGENT_ID', 'fixture-agent')
     vi.stubEnv('AGENTHUB_RUN_ID', 'fixture-run')
-    vi.stubEnv('AGENTHUB_ALLOWED_TOOLS', 'read_artifact')
+    vi.stubEnv('AGENTHUB_ALLOWED_TOOLS', 'read_artifact,load_skill')
     vi.stubGlobal('fetch', fetchMock)
     vi.spyOn(console, 'error').mockImplementation(() => {})
-    await import('../../../../scripts/agenthub-codex-mcp.mjs' as string)
+    await import('../../../scripts/agenthub-codex-mcp.mjs' as string)
   })
 
   afterEach(() => {
@@ -49,8 +50,19 @@ describe('Codex AgentHub MCP result bridge', () => {
       ...(isError === undefined ? {} : { isError }),
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(mocks.handlers.size).toBe(1)
+    expect([...mocks.handlers.keys()]).toEqual(['read_artifact', 'load_skill'])
   })
+
+  it.each([{}, { section: 'index' }, { section: 's1-1234567890abcdef' }])(
+    'passes optional Skill sections through the MCP input schema and internal API (%j)',
+    async selector => {
+      const args = { skillId: 'method', ...selector }
+      const value = { id: 'method', instruction: 'Body', ...selector }
+      fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true, value })))
+      await expect(mocks.handlers.get('load_skill')!(args)).resolves.toMatchObject({ structuredContent: value })
+      expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ toolName: 'load_skill', args })
+    },
+  )
 
   it('keeps string content and omitted metadata unchanged', async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ ok: true, value: 'fixture text' })))

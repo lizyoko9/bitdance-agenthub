@@ -69,6 +69,9 @@ describe('buildSkillContext', () => {
     const out = buildSkillContext([skill('big', long)], { totalInlineBudget: 1500, loadable: true })
     expect(out).toContain('load_skill')
     expect(out).toContain('`big`')
+    expect(out).toContain('section:"index"')
+    expect(out).toContain('load_skill({skillId})')
+    expect(out).not.toContain(long)
   })
 
   it('omits load_skill mention when not loadable (SDK degrade)', () => {

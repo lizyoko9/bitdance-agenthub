@@ -68,7 +68,7 @@ export function buildSkillContext(
   if (catalogOnly.length > 0) {
     sections.push(
       opts.loadable
-        ? '以下方法可按需加载——相关时调用 load_skill(skillId) 获取完整说明：'
+        ? '以下方法按需加载。先用 load_skill({skillId, section:"index"}) 取导言和目录，再用同一个 skillId 和目录返回的 section 标识读取相关小节。无小节或需要全文时用 load_skill({skillId})。'
         : '以下方法可供参考（完整说明未内联）：',
     )
     for (const skill of catalogOnly) {

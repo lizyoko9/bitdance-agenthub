@@ -114,6 +114,41 @@ describe('skill-service integration (temp DB)', () => {
     expect(missing.ok).toBe(false)
   })
 
+  it('checks current Skill scope and revision on every read without changing full loads', async () => {
+    const { db, schema } = await import('@/db/client')
+    const { loadSkillTool } = await import('@/server/tools/load-skill')
+    const instruction = 'Overview\n## Deploy\nPrivate deployment guide\n## Recover\nRepair steps'
+    const method = await svc.createSkill({ name: 'Guide', description: 'Manual', category: 'c', instruction })
+    const ctx = {
+      agentId: 'ag_section', conversationId: 'conv_section', workspacePath: '/tmp',
+      runId: 'run_section', abortSignal: new AbortController().signal,
+    }
+    await db.insert(schema.agents).values({
+      id: ctx.agentId, name: 'Agent', avatar: '🤖', description: 'd', capabilities: [],
+      systemPrompt: 'p', adapterName: 'custom', modelProvider: 'deepseek', modelId: 'm',
+      toolNames: [], skillIds: [], createdAt: Date.now(),
+    })
+    const read = (section?: string) => loadSkillTool.handler({ skillId: method.id, section }, ctx)
+    expect((await read('index')).ok).toBe(false)
+    await svc.updateSkill(method.id, { isGlobalDefault: true })
+    expect(await read()).toStrictEqual({
+      ok: true, value: { id: method.id, name: 'Guide', description: 'Manual', instruction },
+    })
+    const index = await read('index')
+    if (!index.ok) throw new Error(index.error)
+    expect(JSON.stringify(index.value)).not.toContain('Private deployment guide')
+    const keys = (index.value as { sections: { section: string }[] }).sections
+    expect(await read(keys[1].section)).toMatchObject({ ok: true, value: { instruction: '## Recover\nRepair steps' } })
+    await svc.updateSkill(method.id, { instruction: instruction + ' changed' })
+    expect((await read(keys[1].section)).ok).toBe(false)
+    await svc.updateSkill(method.id, { enabled: false })
+    expect((await read('index')).ok).toBe(false)
+    expect((await read(keys[0].section)).ok).toBe(false)
+    await svc.updateSkill(method.id, { enabled: true, isGlobalDefault: false })
+    expect((await read('index')).ok).toBe(false)
+    expect((await read(keys[0].section)).ok).toBe(false)
+  })
+
   it('pending skill install approve creates imported skill + binds to agent', async () => {
     const { db, schema } = await import('@/db/client')
     const { pendingSkillInstalls } = await import('./pending-skill-installs')
