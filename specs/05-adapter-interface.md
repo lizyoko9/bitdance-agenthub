@@ -233,7 +233,7 @@ DeepSeek 等支持思考链的模型在 stream 中会单独输出 `delta.reasoni
 - agent `supportsVision=true` 且 attachments 含 `kind='image'`：把 prompt 包成 OpenAI content blocks 数组，图片走 `image_url` block（base64 data URI），mimeType 来自 attachment row
 - agent `supportsVision=false` 或无图片：纯文本字符串（沿用 OpenAI legacy 单字符串 content）
 
-DeepSeek 的多模态模型（`deepseek-v4-flash`）走标准 OpenAI image_url 协议。
+DeepSeek V4.1 Flash（`deepseek-flash`）走标准 OpenAI `image_url` 协议，图像是独立的内容块。
 
 ### Artifact / Deploy 注入路径
 
