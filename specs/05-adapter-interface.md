@@ -180,6 +180,8 @@ interface AdapterInput {
 
 各 run 独立计数；同一个 adapter 实例中的并行 run 不共用轮数。上限约束请求数量，不保证任务会在该轮数内解决。`maxTurns` 取值不改变原有工具权限、Workspace 边界或 AbortSignal。
 
+带调度授权和 `report_task_result` 的 Custom 子任务在最后 6 轮收到临时收尾提示，剩余数包含当前请求。默认 32 轮时从第 27 轮提醒完成必要验证，第 31 轮提示据实上报，第 32 轮留给无工具结束。工具回执有效后即提示结束，回执有效仅代表报告已收到。最后一轮还未上报会提示说明未完成项。提示只用于当前请求，预算放不下就省略。普通单聊、带请求或工具评测策略的执行、纯文本生成与补写保持原样。提示不强制结束，不追加轮次，也不放宽验收。
+
 正常完成只接受模型明确返回 `finish_reason='stop'` 且没有工具调用；即使恰好是最后允许的一轮，这种响应仍正常完成。已执行最后一轮工具、但模型尚未主动结束时，adapter 先发出可用的 `run.usage`，再抛出 `CustomAgentTerminationError`，其 `code` 与消息前缀均为 `iteration_limit`。AgentRunner 沿现有失败路径将 `status='failed'` 和错误消息写入 `agent_runs`、发布 `run.end.error` 并展示对话内 `[失败]` 信息，不新增 DB 列或事件字段。
 
 `finish_reason='length'` 对应 `output_limit`；内容过滤对应 `content_filter`；缺失或不一致的结束标记对应 `model_interrupted`。这些情况都不能当作模型主动完成，也不执行残缺工具参数。Provider 异常、中止和评测请求预算错误继续沿各自既有路径传播。

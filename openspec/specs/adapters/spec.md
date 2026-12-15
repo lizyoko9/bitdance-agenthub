@@ -127,6 +127,12 @@ CustomAgentAdapter SHALL resolve maxTurns from its runtime option, then AGENTHUB
 - **WHEN** a limit is zero, negative, fractional, nonnumeric or above the allowed maximum
 - **THEN** configuration fails before any model request.
 
+#### Scenario: A dispatched Custom child is approaching the limit
+- **WHEN** a production Custom child has up to six responses left, counting the current response, and the note fits its input budget
+- **THEN** a transient reminder explains the remaining budget and the separate task report and final stop
+- **AND** a validated report receipt prompts a tool-free conclusion without asserting acceptance
+- **AND** the reminder does not accumulate in history, grant a turn, suppress a tool, or change evaluation policy requests.
+
 ### Requirement: Custom termination SHALL distinguish model stop from incomplete execution
 
 CustomAgentAdapter MUST complete normally only for an explicit stop response without tool calls. Exhausting the configured turns while tools are still requested MUST emit available usage and throw an error with stable iteration_limit code and message prefix. Provider length, filtering or incomplete finishes MUST NOT count as normal completion. Existing Runner failure persistence, visible error content and run.end.error SHALL retain these reasons.
