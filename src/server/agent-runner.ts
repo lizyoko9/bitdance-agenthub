@@ -21,7 +21,7 @@ import type {
 import type { DeliveryReceiptView, DeliveryRunAcceptance } from '@/shared/delivery-validation'
 import type { FileDeliveryAdvisory, FileDeliveryCheck, FileDeliveryEvidence, FileDeliveryTarget } from '@/shared/file-delivery-check'
 import { canEditIsolatedProject } from '@/shared/isolated-workspace'
-import { estimateTokens, getModelLimits } from '@/shared/model-registry'
+import { estimateTokens, getModelLimits, requestModelId } from '@/shared/model-registry'
 import { buildSkillContext, skillInlineBudget } from '@/shared/skill-context'
 
 import { agentRegistry } from './adapters/registry'
@@ -787,7 +787,8 @@ async function executeDeliveryDraftRun(
   const finish = (status: RunResult['status'], error?: string) =>
     finalize(runId, args, status, result, error, false)
   if (signal.aborted) return finish('aborted')
-  if (agent.adapterName !== 'custom' || agent.isOrchestrator || !agent.modelProvider || !agent.modelId) {
+  const modelId = requestModelId(agent)
+  if (agent.adapterName !== 'custom' || agent.isOrchestrator || !agent.modelProvider || !modelId) {
     return finish('failed', 'Delivery rule generation requires a configured non-orchestrator Custom Agent.')
   }
   if (trigger.role !== 'user' || trigger.status !== 'complete') {
@@ -832,7 +833,7 @@ async function executeDeliveryDraftRun(
       workspacePath: '',
       apiKey: config.apiKey,
       apiBaseUrl: config.apiBaseUrl,
-      modelId: agent.modelId,
+      modelId,
       toolNames: [],
       customConfig: { modelProvider: agent.modelProvider },
     }, signal)
@@ -861,7 +862,7 @@ async function executeDeliveryDraftRun(
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
     return finish('failed', 'The generator did not return a single valid JSON draft object.')
   }
-  generation.result = { modelId: agent.modelId, candidate: candidateText }
+  generation.result = { modelId, candidate: candidateText }
   return finish('complete')
 }
 
@@ -2945,7 +2946,7 @@ async function buildAdapterInput(
     workspacePath: effectiveCwd,
     systemPrompt: systemPromptWithWorkspace,
     ...apiConfig,
-    modelId: agent.modelId,
+    modelId: requestModelId(agent),
     toolNames: effectiveToolNames,
     historySearchEnabled: ordinaryCustom,
     textPagingEnabled: ordinaryCustom && process.env.AGENTHUB_CUSTOM_TEXT_PAGING === 'on',

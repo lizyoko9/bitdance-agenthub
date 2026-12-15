@@ -1,3 +1,4 @@
+import { DEEPSEEK_FLASH_MODEL_ID } from './model-registry'
 import type { ModelProvider } from './types'
 
 export type AgentBuilderAdapter = 'custom' | 'claude-code' | 'codex'
@@ -7,7 +8,7 @@ export const AGENT_BUILDER_PROVIDER_DEFAULTS: Record<
   AgentBuilderProvider,
   { label: string; defaultModel: string }
 > = {
-  deepseek: { label: 'DeepSeek', defaultModel: 'deepseek-v4-flash' },
+  deepseek: { label: 'DeepSeek', defaultModel: DEEPSEEK_FLASH_MODEL_ID },
   anthropic: { label: 'Anthropic', defaultModel: 'claude-opus-4-7' },
   openai: { label: 'OpenAI', defaultModel: 'gpt-4o' },
   'volcano-ark': { label: '火山方舟 (豆包)', defaultModel: 'doubao-seed-2-0-lite-260428' },

@@ -1250,7 +1250,7 @@ function AgentConfigForm({
           <span className="min-w-0">
             <span className="block text-xs font-medium">该模型支持视觉（多模态）</span>
             <span className="mt-0.5 block text-[11px] leading-4 text-muted-foreground">
-              勾选后发图片时会按模型能力传入。模型不支持会被 API 拒绝，请确认 modelId 真的支持视觉。
+              开启后，随消息附加的图片会发送给模型服务商。请确认所选模型支持图片。
             </span>
           </span>
         </label>

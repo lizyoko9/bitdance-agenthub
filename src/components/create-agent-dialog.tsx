@@ -41,6 +41,7 @@ import {
   type AgentToolName as ToolName,
 } from '@/shared/agent-builder-config'
 import { validateCodexBaseUrl } from '@/shared/codex-compat'
+import { requestModelId } from '@/shared/model-registry'
 import {
   validateOpenAICompatibleApiKey,
   validateOpenAICompatibleBaseUrl,
@@ -82,6 +83,7 @@ export function CreateAgentDialog({
   const [supportsVision, setSupportsVision] = useState(true)
   const [apiKey, setApiKey] = useState('')
   const [apiBaseUrl, setApiBaseUrl] = useState('')
+  const effectiveModel = requestModelId({ adapterName: adapterKind, modelProvider: provider, modelId, apiBaseUrl })
   const [showApiKey, setShowApiKey] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -527,6 +529,9 @@ export function CreateAgentDialog({
                         className="flex-1 font-mono text-xs"
                       />
                     </div>
+                    {effectiveModel !== modelId && (
+                      <p className="col-start-2 text-xs text-muted-foreground">当前为旧名称，请求时使用 {effectiveModel}（V4.1 Flash）。</p>
+                    )}
                   </div>
                 ) : (
                   <div className="grid grid-cols-[80px_1fr] items-start gap-3">
@@ -674,8 +679,8 @@ export function CreateAgentDialog({
                       <div className="text-xs font-medium">该模型支持视觉（多模态）</div>
                       <div className="mt-0.5 text-[10px] text-muted-foreground">
                         {adapterKind === 'codex'
-                          ? '勾选后，发图片时会以本地图片输入传给 Codex SDK。模型不支持会被拒绝，请确认 modelId 支持视觉。'
-                          : '勾选后，发图片时会以 base64 注入 messages.content。模型不支持会被 API 拒绝 (400)，请确认你填的 modelId 真的支持视觉。'}
+                          ? '开启后，Codex 可读取你随消息发送的图片。请确认所选模型支持图片。'
+                          : '开启后，随消息附加的图片会发送给模型服务商。请确认所选模型支持图片。'}
                       </div>
                     </div>
                   </label>

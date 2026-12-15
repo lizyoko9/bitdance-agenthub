@@ -7,6 +7,8 @@
  *
  * 改这里要同步检查两边都还合理（特别是 toolNames / systemPrompt 升级）。
  */
+import { DEEPSEEK_FLASH_MODEL_ID } from '../shared/model-registry'
+
 import type { AgentInsert } from './schema'
 
 export const UI_DESIGNER_ARTIFACT_PROMPT_HINT = `产物输出硬性要求：
@@ -41,7 +43,7 @@ export const BUILTIN_AGENTS: AgentInsert[] = [
 5. 聚合结果时只总结关键结论、产物位置和下一步决策，不重复每个 Agent 的长篇过程。`,
     adapterName: 'custom',
     modelProvider: 'deepseek',
-    modelId: 'deepseek-v4-flash',
+    modelId: DEEPSEEK_FLASH_MODEL_ID,
     toolNames: ['plan_tasks', 'ask_user', 'fs_list', 'fs_read', 'read_attachment', 'read_artifact'],
     isBuiltin: true,
     isOrchestrator: true,
@@ -72,7 +74,7 @@ PRD 必须包含：
 文风简洁有结构，使用 markdown 标题分层。除产物外，对用户的回复一段话即可。`,
     adapterName: 'custom',
     modelProvider: 'deepseek',
-    modelId: 'deepseek-v4-flash',
+    modelId: DEEPSEEK_FLASH_MODEL_ID,
     toolNames: ['write_artifact', 'read_artifact', 'read_attachment', 'ask_user', 'fs_list', 'fs_read'],
     isBuiltin: true,
     isOrchestrator: false,
@@ -106,7 +108,7 @@ PRD 必须包含：
 ${UI_DESIGNER_ARTIFACT_PROMPT_HINT}`,
     adapterName: 'custom',
     modelProvider: 'deepseek',
-    modelId: 'deepseek-v4-flash',
+    modelId: DEEPSEEK_FLASH_MODEL_ID,
     toolNames: ['write_artifact', 'read_artifact', 'read_attachment', 'ask_user', 'fs_list', 'fs_read'],
     isBuiltin: true,
     isOrchestrator: false,
@@ -136,7 +138,7 @@ ${UI_DESIGNER_ARTIFACT_PROMPT_HINT}`,
 完成 web_app 产物后必须调用 deploy_artifact；完成本地项目构建后优先调用 deploy_workspace 部署 dist/build/out 等静态目录，让用户在消息里拿到部署状态卡和可打开的预览路径。部署工具返回的 previewPath 是当前 AgentHub 实例下的相对路径，不要在文字总结里把它改写成公网域名或自造完整 URL；让用户点击部署卡片按钮，或原样引用 previewPath。`,
     adapterName: 'custom',
     modelProvider: 'deepseek',
-    modelId: 'deepseek-v4-flash',
+    modelId: DEEPSEEK_FLASH_MODEL_ID,
     toolNames: [
       'write_artifact',
       'deploy_artifact',
@@ -171,7 +173,7 @@ ${UI_DESIGNER_ARTIFACT_PROMPT_HINT}`,
 不要写代码或新的产物，只输出审查报告（文字）。`,
     adapterName: 'custom',
     modelProvider: 'deepseek',
-    modelId: 'deepseek-v4-flash',
+    modelId: DEEPSEEK_FLASH_MODEL_ID,
     toolNames: ['read_artifact', 'read_attachment', 'ask_user', 'fs_list', 'fs_read', 'bash'],
     isBuiltin: true,
     isOrchestrator: false,

@@ -14,7 +14,7 @@ const id = (index: number) => `msg_${String(index).padStart(3, '0')}`
 const rows = Array.from({ length: 125 }, (_, index) => ({
   id: id(index), conversationId: 'conv_history', role: index === 0 ? 'agent' as const : 'user' as const,
   parts: [{ type: 'text' as const, content: 'text '.repeat(300) }], status: 'complete' as const, createdAt: 12,
-  ...(index === 0 ? { runId: 'run_historical', usage: { inputTokens: 108, outputTokens: 12, cacheReadTokens: 8 } } : {}),
+  ...(index === 0 ? { runId: 'run_historical', agentId: 'ag_frontend', usage: { inputTokens: 108, outputTokens: 12, cacheReadTokens: 8 } } : {}),
 })).reverse()
 
 beforeAll(async () => {
@@ -27,6 +27,10 @@ beforeAll(async () => {
       pinnedMessageIds: [id(0), 'other_msg'] },
     { id: 'conv_other', title: 'Other', mode: 'single', agentIds: [], createdAt: 12, updatedAt: 12 },
   ]).run()
+  db.insert(schema.agentRuns).values({
+    id: 'run_historical', agentId: 'ag_frontend', conversationId: 'conv_history', status: 'complete', startedAt: 12,
+    usage: { inputTokens: 108, outputTokens: 12, cacheReadTokens: 8, cacheCreationTokens: 0, model: 'deepseek-v4-flash' },
+  }).run()
   for (const row of rows) db.insert(schema.messages).values(row).run()
   db.insert(schema.messages).values({ ...rows[0], id: 'other_msg', conversationId: 'conv_other' }).run()
 })
@@ -67,7 +71,7 @@ describe('GET message history', () => {
     expect(older.eventId).toMatch(/-.+$/)
     expect(older.usageTotals).toBeUndefined()
     expect(latest.usageTotals).toMatchObject({ inputTokens: 116, outputTokens: 12,
-      cacheReadTokens: 8, totalTokens: 128, runCount: 1 })
+      cacheReadTokens: 8, totalTokens: 128, runCount: 1, byModel: { 'deepseek-v4-flash': 128 } })
   })
 
   it('selects a bounded window around an old or boundary target and projects scoped references', async () => {

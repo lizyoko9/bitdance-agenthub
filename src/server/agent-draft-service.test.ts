@@ -38,7 +38,7 @@ describe('agent draft service', () => {
 
     expect(draft.adapterName).toBe('custom')
     expect(draft.modelProvider).toBe('deepseek')
-    expect(draft.modelId).toBe('deepseek-v4-flash')
+    expect(draft.modelId).toBe('deepseek-flash')
     expect(draft.toolNames).not.toEqual(expect.arrayContaining(['plan_tasks']))
   })
 

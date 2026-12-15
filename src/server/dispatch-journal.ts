@@ -4,6 +4,7 @@ import { realpathSync, statSync } from 'node:fs'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 
 import { db, schema } from '@/db/client'
+import { requestModelId } from '@/shared/model-registry'
 import type { PendingDispatchPlan } from '@/shared/types'
 
 import type { CommandCheck } from './dispatch-task-context'
@@ -14,9 +15,10 @@ type Attempt = typeof attempts.$inferSelect
 type Review = typeof reviews.$inferSelect
 
 export function beginAttempt(input: Pick<Attempt, 'id' | 'parentRunId' | 'taskId' | 'agentId' | 'round' | 'attempt'>) {
-  const agent = db.select({ modelId: schema.agents.modelId }).from(schema.agents)
+  const { adapterName, modelProvider, modelId, apiBaseUrl } = schema.agents
+  const agent = db.select({ adapterName, modelProvider, modelId, apiBaseUrl }).from(schema.agents)
     .where(eq(schema.agents.id, input.agentId)).get()
-  db.insert(attempts).values({ ...input, modelId: agent?.modelId, status: 'running', startedAt: Date.now() }).run()
+  db.insert(attempts).values({ ...input, modelId: agent && requestModelId(agent), status: 'running', startedAt: Date.now() }).run()
 }
 
 export function finishAttempt(id: string, result: {

@@ -13,6 +13,23 @@
 
 import type { ModelProvider } from './types'
 
+export const DEEPSEEK_FLASH_MODEL_ID = 'deepseek-flash'
+
+/** 只在发往 DeepSeek 官方端点时规范旧别名。保留配置原值，避免改变待审计划的指纹。 */
+export function requestModelId(agent: {
+  adapterName: string
+  modelProvider: ModelProvider | null
+  modelId: string | null
+  apiBaseUrl?: string | null
+}) {
+  const { adapterName, modelProvider, modelId, apiBaseUrl } = agent
+  if (adapterName !== 'custom' || modelProvider !== 'deepseek' || modelId !== 'deepseek-v4-flash') return modelId
+  const base = apiBaseUrl?.trim().replace(/\/+$/, '')
+  return !base || base === 'https://api.deepseek.com' || base === 'https://api.deepseek.com/v1'
+    ? DEEPSEEK_FLASH_MODEL_ID
+    : modelId
+}
+
 /** 单位：tokens。整个会话能装进 LLM 一次调用的总 token 上限（input + output）。 */
 const PROVIDER_FALLBACK_CONTEXT: Record<ModelProvider, number> = {
   anthropic: 200_000,
@@ -28,6 +45,7 @@ const DEFAULT_OUTPUT_RESERVE = 4096
 const KNOWN_MODELS: Record<string, { context: number; outputReserve?: number }> = {
   // DeepSeek
   'deepseek-chat': { context: 64_000 },
+  // deepseek-flash 使用 DeepSeek 的 64K 保守预算，切换别名不扩大请求。
   'deepseek-v4-flash': { context: 64_000 },
   'deepseek-v4': { context: 64_000 },
   'deepseek-reasoner': { context: 128_000, outputReserve: 16_384 }, // R1 系列 thinking 吃 token

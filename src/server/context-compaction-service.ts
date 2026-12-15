@@ -17,7 +17,7 @@ import {
   getEffectiveAnthropicBaseUrl,
   getEffectiveApiKey,
 } from '@/server/settings-service'
-import { estimateTokens } from '@/shared/model-registry'
+import { estimateTokens, requestModelId } from '@/shared/model-registry'
 import type { DeployStatusRecord, MessagePart, ModelProvider } from '@/shared/types'
 
 const RECENT_MESSAGES_TO_KEEP = 6
@@ -357,21 +357,22 @@ async function chooseSummaryModel(agentIds: string[]): Promise<SummaryModelChoic
 }
 
 async function choiceFromCustomAgent(agent: AgentRow): Promise<SummaryModelChoice | null> {
-  if (agent.adapterName !== 'custom' || !agent.modelProvider || !agent.modelId) return null
+  const modelId = requestModelId(agent)
+  if (agent.adapterName !== 'custom' || !agent.modelProvider || !modelId) return null
   if (agent.modelProvider === 'anthropic') {
     const key = agent.apiKey ?? (await getEffectiveApiKey('anthropic'))
     if (!key) return null
     return buildAnthropicChoice(
       key,
       agent.apiBaseUrl ?? (await getEffectiveAnthropicBaseUrl()),
-      agent.modelId,
+      modelId,
     )
   }
   if (agent.modelProvider === 'openai-compatible') {
     if (!agent.apiKey || !agent.apiBaseUrl) return null
     return buildOpenAICompatibleChoice(
       agent.modelProvider,
-      agent.modelId,
+      modelId,
       agent.apiKey,
       agent.apiBaseUrl,
     )
@@ -384,7 +385,7 @@ async function choiceFromCustomAgent(agent: AgentRow): Promise<SummaryModelChoic
 
   return buildOpenAICompatibleChoice(
     agent.modelProvider,
-    agent.modelId,
+    modelId,
     key,
     agent.apiBaseUrl,
   )

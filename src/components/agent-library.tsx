@@ -19,6 +19,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import type { AgentRow } from '@/db/schema'
 import { deleteAgent as deleteAgentAPI } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import { requestModelId } from '@/shared/model-registry'
 import { useAgentList, useAppStore } from '@/stores/app-store'
 
 /**
@@ -108,7 +109,7 @@ export function AgentLibrary() {
                   </div>
                   <div className="mt-0.5 font-mono text-[9px] text-muted-foreground">
                     {a.adapterName}
-                    {a.modelId ? ` · ${a.modelId}` : ''}
+                    {a.modelId ? ` · ${requestModelId(a)}` : ''}
                   </div>
                 </div>
                 <div className="flex shrink-0 self-center gap-1 opacity-0 transition group-hover:opacity-100">

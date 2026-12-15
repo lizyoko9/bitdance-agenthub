@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/popover'
 import type { AgentRow } from '@/db/schema'
 import { cn } from '@/lib/utils'
+import { requestModelId } from '@/shared/model-registry'
 
 type Size = 'xs' | 'sm' | 'md' | 'lg'
 
@@ -98,7 +99,7 @@ export function AgentInfoPopover({
               <ShieldCheck className="size-3" />
               <span className="font-mono">
                 {agent.adapterName}
-                {agent.modelId ? ` · ${providerLabel ?? agent.modelProvider} / ${agent.modelId}` : ''}
+                {agent.modelId ? ` · ${providerLabel ?? agent.modelProvider} / ${requestModelId(agent)}` : ''}
               </span>
             </div>
             {agent.toolNames.length > 0 && (

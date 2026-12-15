@@ -107,13 +107,18 @@ function listMessageUsage(scope: SQL): ConversationUsageTotal {
   }
   const runs = new Set<string>()
   let first = true
+  const run = schema.agentRuns
   const usageRows = db.select({
-    usage: table.usage, runId: table.runId, agentId: table.agentId, modelId: schema.agents.modelId,
-  }).from(table).leftJoin(schema.agents, eq(table.agentId, schema.agents.id))
+    usage: table.usage, runId: table.runId, agentId: table.agentId,
+    runUsage: run.usage, configuredModel: schema.agents.modelId,
+  }).from(table)
+    .leftJoin(run, and(eq(table.runId, run.id), eq(table.conversationId, run.conversationId), eq(table.agentId, run.agentId)))
+    .leftJoin(schema.agents, eq(table.agentId, schema.agents.id))
     .where(and(scope, eq(table.role, 'agent'), isNotNull(table.usage)))
     .orderBy(desc(table.createdAt), desc(table.id))
     .all()
-  for (const { usage, runId, agentId, modelId } of usageRows) {
+  for (const { usage, runId, agentId, runUsage, configuredModel } of usageRows) {
+    const modelId = runUsage?.model ?? configuredModel
     if (!usage) continue
     const prompt = getPromptTokenTotal(usage)
     if (first) {

@@ -74,8 +74,8 @@ async function deliver(options: {
     name: 'Inventory', avatar: '📦', description: 'Offline delivery', capabilities: [], skillIds: [],
     systemPrompt: options.origin === 'agent' ? configured : 'PRIVATE_AGENT_INSTRUCTIONS',
     modelProvider: options.provider ?? 'openai-compatible',
-    modelId: options.provider === 'deepseek' ? 'deepseek-flash' : 'fixture-model', toolNames: ['fs_read', 'fs_write'],
-    apiKey: 'offline-fixture', apiBaseUrl: 'https://offline.invalid/v1',
+    modelId: options.provider === 'deepseek' ? 'deepseek-v4-flash' : 'fixture-model', toolNames: ['fs_read', 'fs_write'],
+    apiKey: 'offline-fixture', apiBaseUrl: options.provider === 'deepseek' ? undefined : 'https://offline.invalid/v1',
   })
   const { id: conversationId } = await conversations.createConversation({ mode: 'single', agentIds: [agent.id] })
   await conversations.setConversationApprovalMode(conversationId, 'auto')
@@ -152,10 +152,12 @@ it.each([
 
 it('uses the DeepSeek output limit and disabled thinking only for the advisory request', async () => {
   const { receipt } = await deliver({ provider: 'deepseek' })
+  expect(receipt.advisory?.modelId).toBe('deepseek-flash')
   expect(receipt.advisory?.status).toBe('pass')
   const requests = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
   expect(requests).toHaveLength(4)
   for (const parent of requests.slice(0, 3)) {
+    expect(parent.model).toBe('deepseek-flash')
     expect(parent.max_tokens).toBeUndefined()
     expect(parent.thinking).toBeUndefined()
   }
