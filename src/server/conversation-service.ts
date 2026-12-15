@@ -849,20 +849,21 @@ export async function reviseDispatchPlan(args: {
   const messageId = newMessageId()
   const now = Date.now()
   const parts: MessagePart[] = [{ type: 'text', content: args.feedback }]
-  await db.insert(schema.messages).values({
-    id: messageId,
-    conversationId: args.conversationId,
-    role: 'user',
-    parts,
-    status: 'complete',
-    mentionedAgentIds: [],
-    parentMessageId: null,
-    createdAt: now,
+  const ok = pendingDispatchPlans.revise(args.planId, args.feedback, () => {
+    db.insert(schema.messages).values({
+      id: messageId,
+      conversationId: args.conversationId,
+      role: 'user',
+      parts,
+      status: 'complete',
+      mentionedAgentIds: [],
+      parentMessageId: null,
+      createdAt: now,
+    }).run()
+    db.update(schema.conversations).set({ updatedAt: now })
+      .where(eq(schema.conversations.id, args.conversationId)).run()
   })
-  await db
-    .update(schema.conversations)
-    .set({ updatedAt: now })
-    .where(eq(schema.conversations.id, args.conversationId))
+  if (!ok) return { ok: false, error: '计划或执行环境已变化，无法修订。' }
   eventBus.publish({
     type: 'message.added',
     conversationId: args.conversationId,
@@ -882,8 +883,7 @@ export async function reviseDispatchPlan(args: {
     },
   })
 
-  const ok = pendingDispatchPlans.revise(args.planId, args.feedback)
-  return ok ? { ok: true } : { ok: false, error: 'Failed to revise pending dispatch plan' }
+  return { ok: true }
 }
 
 function decideResponders(

@@ -27,6 +27,10 @@ export class DispatchRevisions {
     for (const text of draft.entries) this.add(text)
   }
 
+  feedback(): string[] {
+    return [...this.entries]
+  }
+
   render(kind: 'approved' | 'draft'): string {
     if (!this.entries.length && !this.omitted) return ''
     return [

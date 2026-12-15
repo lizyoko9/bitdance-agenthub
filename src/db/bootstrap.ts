@@ -140,6 +140,33 @@ const DDL: string[] = [
     finished_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_runs_parent ON agent_runs(parent_run_id)`,
+  `CREATE TABLE IF NOT EXISTS dispatch_attempts (
+    id TEXT PRIMARY KEY NOT NULL,
+    parent_run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    model_id TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    command_checks TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_dispatch_attempt ON dispatch_attempts(parent_run_id, round, task_id, attempt)`,
+  `CREATE TABLE IF NOT EXISTS dispatch_reviews (
+    id TEXT PRIMARY KEY NOT NULL,
+    parent_run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,
+    round INTEGER NOT NULL,
+    owner_pid INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    feedback TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_dispatch_review_parent ON dispatch_reviews(parent_run_id)`,
 
   `CREATE TABLE IF NOT EXISTS custom_context_projections (
     run_id TEXT NOT NULL REFERENCES agent_runs(id) ON DELETE CASCADE,

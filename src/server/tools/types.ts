@@ -10,6 +10,8 @@ export interface ToolContext {
   agentId: string
   runId: string
   abortSignal: AbortSignal
+  /** A host dispatch may lose access while an approval is pending. */
+  authorizeDispatch?: () => boolean
   artifactPagingEnabled?: boolean
   textPagingEnabled?: boolean
   historySearchEnabled?: boolean

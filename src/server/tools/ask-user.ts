@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { pendingQuestions } from '@/server/pending-questions'
+import { waitOutsideDispatchSlot } from '@/server/dispatch-slot'
 import type { AskUserAnswer } from '@/shared/types'
 
 import type { ToolDef } from './types'
@@ -84,22 +85,22 @@ export const askUserTool: ToolDef = {
       return { ok: false, error: `Invalid args: ${parsed.error.message}` }
     }
 
-    const pending = pendingQuestions.register({
-      conversationId: ctx.conversationId,
-      agentId: ctx.agentId,
-      runId: ctx.runId,
-      questions: parsed.data.questions,
-    })
-
-    const decision = await new Promise<Record<string, AskUserAnswer> | null>((resolve) => {
-      pendingQuestions.attachResolver(pending.id, resolve)
-      const onAbort = () => {
-        pendingQuestions.cancel(pending.id)
-        resolve(null)
-      }
+    const decision = await waitOutsideDispatchSlot(ctx.runId, ctx.abortSignal, () => new Promise<Record<string, AskUserAnswer> | null>((resolve) => {
+      const onAbort = () => pendingQuestions.cancel(pending.id)
+      const pending = pendingQuestions.register({
+        conversationId: ctx.conversationId,
+        agentId: ctx.agentId,
+        runId: ctx.runId,
+        questions: parsed.data.questions,
+        resolver: answer => {
+          ctx.abortSignal.removeEventListener('abort', onAbort)
+          resolve(answer)
+        },
+      })
+      if (!pendingQuestions.get(pending.id)) return
       if (ctx.abortSignal.aborted) onAbort()
       else ctx.abortSignal.addEventListener('abort', onAbort, { once: true })
-    })
+    }))
 
     if (!decision) {
       return { ok: false, error: 'User did not answer the question (aborted)' }

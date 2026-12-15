@@ -73,11 +73,15 @@ export const installSkillTool: ToolDef = {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
     if (ctx.abortSignal.aborted) return { ok: false, error: '本次运行已中止，未安装 Skill' }
+    if (ctx.authorizeDispatch && !ctx.authorizeDispatch()) {
+      return { ok: false, error: 'Dispatch workspace or permissions changed' }
+    }
     const pending = pendingSkillInstalls.register({
       conversationId: ctx.conversationId,
       agentId: ctx.agentId,
       runId: ctx.runId,
       sourceUrl: finalUrl,
+      authorizeDispatch: ctx.authorizeDispatch,
       ...draft,
     })
 
@@ -94,6 +98,9 @@ export const installSkillTool: ToolDef = {
     })
 
     if (!decision.installed) {
+      if (ctx.authorizeDispatch && !ctx.authorizeDispatch()) {
+        return { ok: false, error: 'Dispatch workspace or permissions changed' }
+      }
       return { ok: false, error: '用户未批准该 Skill 安装' }
     }
     return {

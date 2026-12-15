@@ -4,7 +4,7 @@ import OpenAI from 'openai'
 import type { ChatCompletionCreateParamsStreaming } from 'openai/resources/chat/completions'
 
 import { newMessageId } from '@/server/ids'
-import { isIsolatedWorkspaceTool } from '@/server/isolated-workspace-types'
+import { isDispatchConversationTool, isIsolatedWorkspaceTool } from '@/server/isolated-workspace-types'
 import { toolRegistry } from '@/server/tools/registry'
 import type { ToolContext, ToolResult } from '@/server/tools/types'
 import type { DeployStatusRecord, ModelProvider, StreamEvent } from '@/shared/types'
@@ -125,10 +125,15 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       agentId: input.agentId,
       runId: input.runId,
       abortSignal: signal,
+      ...(input.authorizeDispatch ? { authorizeDispatch: input.authorizeDispatch } : {}),
       ...(this.artifactPagingEnabled && !isolatedTools ? { artifactPagingEnabled: true } : {}),
       ...(archiveBashOutput ? { bashOutputArchiveEnabled: true } : {}),
       ...(input.textPagingEnabled && !isolatedTools ? { textPagingEnabled: true } : {}),
       ...(input.historySearchEnabled && !isolatedTools ? { historySearchEnabled: true } : {}),
+    }
+
+    const checkDispatch = () => {
+      if (ctx.authorizeDispatch && !ctx.authorizeDispatch()) throw new Error('Dispatch workspace or permissions changed')
     }
 
     // 构造 user message content：若 agent 声明 vision + 实际有图片，走 multimodal blocks
@@ -249,6 +254,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       }
       let stream: Awaited<ReturnType<typeof client.chat.completions.create>>
       try {
+        checkDispatch()
         if (recordProjection) {
           reportCustomProjection(recordProjection, 'prepared', turn, prepared, fixedMessageCount, exchanges, omittedExchanges)
         }
@@ -438,7 +444,8 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
         return baseEvent(input, { type: 'tool.result', messageId, callId: tc.id, result: denial, isError: true })
       }
       for (const tc of toolCalls) {
-        if (isolatedTools && (!isolatedTools.has(tc.name) || !isIsolatedWorkspaceTool(tc.name))) {
+        if (isolatedTools && (!isolatedTools.has(tc.name) ||
+            !(isIsolatedWorkspaceTool(tc.name) || (input.isolatedDispatch && isDispatchConversationTool(tc.name))))) {
           yield denyTool(tc, 'Tool is not authorized for this isolated task')
           continue
         }
@@ -461,6 +468,7 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
 
         try {
           // Consumers may execute a tool as soon as tool.call is published.
+          checkDispatch()
           this.options.toolPolicy?.beforeTool({
             runId: input.runId,
             agentId: input.agentId,
@@ -498,6 +506,8 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           args,
         })
 
+        // The event consumer can yield control before the handler runs.
+        checkDispatch()
         const result = correction && 'executeBash' in correction
           ? await correction.executeBash(args, signal)
           : input.executeIsolatedTool && isIsolatedWorkspaceTool(tc.name)

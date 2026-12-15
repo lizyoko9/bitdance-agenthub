@@ -14,6 +14,7 @@ import { createAndBindSkill } from './skill-service'
 
 interface PendingEntry {
   install: PendingSkillInstall
+  authorizeDispatch?: () => boolean
   resolver: ((decision: { installed: boolean; skillId?: string }) => void) | null
 }
 
@@ -29,6 +30,7 @@ class PendingSkillInstallsStore {
     description: string
     category: string
     instruction: string
+    authorizeDispatch?: () => boolean
   }): PendingSkillInstall {
     const install: PendingSkillInstall = {
       id: newPendingSkillInstallId(),
@@ -42,7 +44,7 @@ class PendingSkillInstallsStore {
       instruction: args.instruction,
       createdAt: Date.now(),
     }
-    this.map.set(install.id, { install, resolver: null })
+    this.map.set(install.id, { install, resolver: null, authorizeDispatch: args.authorizeDispatch })
 
     eventBus.publish({
       type: 'skill_install.pending',
@@ -76,6 +78,10 @@ class PendingSkillInstallsStore {
   async approve(id: string): Promise<boolean> {
     const entry = this.take(id)
     if (!entry) return false
+    if (entry.authorizeDispatch && !entry.authorizeDispatch()) {
+      this.finalize(entry, false)
+      return true
+    }
     const { install } = entry
 
     let skillId: string | undefined

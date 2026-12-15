@@ -213,6 +213,9 @@ export async function executeBashCommand(
     }
   }
 
+  if (ctx.authorizeDispatch && !ctx.authorizeDispatch()) {
+    return { ok: false, error: 'Dispatch workspace or permissions changed' }
+  }
   return runShellCommand(args, cwd, ctx)
 }
 

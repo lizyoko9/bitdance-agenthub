@@ -9,7 +9,7 @@ import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'driz
 import type { IsolatedWorkspaceBinding } from '@/server/isolated-workspace-types'
 import type { DeliveryFixture, DeliveryInput, DeliveryReceiptView, DeliveryRequirement, DeliveryRunAcceptance } from '@/shared/delivery-validation'
 import type { SkillCandidateDraft } from '@/shared/skill-candidates'
-import type { ArtifactContent, ArtifactType, AdapterName, MessagePart, ModelProvider } from '@/shared/types'
+import type { ArtifactContent, ArtifactType, AdapterName, DispatchPlanItem, MessagePart, ModelProvider } from '@/shared/types'
 
 // ─── Agents ──────────────────────────────────────────────────
 export const agents = sqliteTable('agents', {
@@ -255,6 +255,33 @@ export const agentRuns = sqliteTable(
   },
   (t) => [index('idx_runs_parent').on(t.parentRunId)],
 )
+
+export const dispatchAttempts = sqliteTable('dispatch_attempts', {
+  id: text('id').primaryKey(),
+  parentRunId: text('parent_run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  round: integer('round').notNull(),
+  taskId: text('task_id').notNull(),
+  attempt: integer('attempt').notNull(),
+  agentId: text('agent_id').notNull(),
+  modelId: text('model_id'),
+  status: text('status', { enum: ['running', 'complete', 'failed', 'aborted', 'interrupted'] }).notNull(),
+  error: text('error'),
+  commandChecks: text('command_checks', { mode: 'json' }).$type<('succeeded' | 'failed' | 'pending')[]>(),
+  startedAt: integer('started_at').notNull(),
+  finishedAt: integer('finished_at'),
+}, t => [uniqueIndex('idx_dispatch_attempt').on(t.parentRunId, t.round, t.taskId, t.attempt)])
+
+export const dispatchReviews = sqliteTable('dispatch_reviews', {
+  id: text('id').primaryKey(),
+  parentRunId: text('parent_run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  round: integer('round').notNull(),
+  ownerPid: integer('owner_pid').notNull(),
+  status: text('status', { enum: ['pending', 'approved', 'revised', 'rejected', 'interrupted'] }).notNull(),
+  plan: text('plan', { mode: 'json' }).notNull().$type<DispatchPlanItem[]>(),
+  feedback: text('feedback', { mode: 'json' }).notNull().$type<string[]>(),
+  fingerprint: text('fingerprint').notNull(),
+  createdAt: integer('created_at').notNull(),
+}, t => [index('idx_dispatch_review_parent').on(t.parentRunId)])
 
 export const customContextProjections = sqliteTable(
   'custom_context_projections',

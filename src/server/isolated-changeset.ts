@@ -55,7 +55,7 @@ interface StoredChangeset {
 const moduleGlobal = globalThis as typeof globalThis & { agentHubIsolatedSourceLocks?: Map<string, Promise<void>> }
 const locks = moduleGlobal.agentHubIsolatedSourceLocks ??= new Map()
 
-async function withSourceLock<T>(root: string, work: () => Promise<T>): Promise<T> {
+export async function withSourceLock<T>(root: string, work: () => Promise<T>): Promise<T> {
   const previous = locks.get(root) ?? Promise.resolve()
   let release!: () => void
   const current = new Promise<void>(resolve => { release = resolve })
@@ -290,12 +290,15 @@ export async function recordIsolatedChangeset(args: {
   runId: string
   source: IsolatedSource
   snapshot: IsolatedSnapshot
+  /** Check the final delta, including an empty one, before it can become an applicable review. */
+  checkChanges?: (changes: readonly IsolatedChangeSummary[]) => void
 }): Promise<IsolatedChangesetView | null> {
   const { conversationId, runId, source } = args
   if (conversationId !== source.conversationId) throw new Error('Isolated source belongs to a different conversation')
   const parent = conversationDirectory(conversationId)
   const directory = path.join(parent, validateId(runId))
   const { changes, changesBytes } = makeChanges(source, args.snapshot)
+  if (!changes.some(change => change.reason !== undefined)) args.checkChanges?.(changes)
   if (changes.length === 0) return null
   const manifest: Manifest = {
     version: 1, conversationId, runId, root: source.root, workspaceId: source.workspaceId,

@@ -354,6 +354,7 @@ export interface PendingQuestion {
 }
 
 export interface PendingDispatchPlan {
+  recovered?: boolean
   id: string                  // pdp_<nanoid>
   conversationId: string
   agentId: string

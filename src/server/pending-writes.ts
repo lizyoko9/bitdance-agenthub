@@ -16,6 +16,7 @@ import { newPendingWriteId } from './ids'
 
 interface PendingEntry {
   write: PendingWrite
+  authorizeDispatch?: () => boolean
   workspace: WorkspaceRow
   resolver: ((decision: { applied: boolean }) => void) | null
   /** true = approve 时不调 writeFileInWorkspace（写盘由调用方负责，如 Claude Code SDK 内置 Edit/Write）。 */
@@ -34,6 +35,7 @@ class PendingWritesStore {
     oldContent: string | null
     newContent: string
     workspace: WorkspaceRow
+    authorizeDispatch?: () => boolean
     /** 默认 false：approve 时调 writeFileInWorkspace 自己写盘（适用 AgentHub 自带 fs_write 工具）。
      *  true：approve 后不写盘，仅 resolver 通知调用方放行（适用 ClaudeCodeAdapter，SDK 自己写）。 */
     skipWrite?: boolean
@@ -53,6 +55,7 @@ class PendingWritesStore {
     this.map.set(id, {
       write,
       workspace: args.workspace,
+      authorizeDispatch: args.authorizeDispatch,
       resolver: null,
       skipWrite: args.skipWrite ?? false,
     })
@@ -87,6 +90,7 @@ class PendingWritesStore {
   approve(id: string): boolean {
     const entry = this.map.get(id)
     if (!entry) return false
+    if (entry.authorizeDispatch && !entry.authorizeDispatch()) return this.reject(id)
     if (!entry.skipWrite) {
       try {
         writeFileInWorkspace(entry.workspace, entry.write.path, entry.write.newContent)

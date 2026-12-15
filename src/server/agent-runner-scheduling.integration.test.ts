@@ -44,6 +44,8 @@ interface Worker {
   holdAfterAbort?: boolean
   writeEvidence?: boolean
   writePath?: string
+  ask?: boolean
+  answered?: boolean
   reportStatus?: 'complete' | 'failed' | 'blocked'
 }
 
@@ -101,6 +103,12 @@ class ControlledAdapter implements AgentPlatformAdapter {
         yield { ...base, type: 'tool.result', messageId, callId, result: result.value, isError: false }
       }
       worker.input = input
+      if (worker.ask) {
+        const response = await tools.execute('ask_user', { questions: [{
+          question: 'Continue?', header: 'Check', options: [{ label: 'Yes' }, { label: 'No' }],
+        }] }, context)
+        worker.answered = response.ok
+      }
       await (worker.holdAfterAbort ? worker.finish.promise : Promise.race([worker.finish.promise, worker.aborted.promise]))
       if (!signal.aborted) {
         const args = { status: worker.reportStatus ?? 'complete', summary: `Observed ${worker.id}`,
@@ -169,7 +177,7 @@ async function scenario(
   for (const task of tasks) {
     const agent = await agents.createCustomAgent({ name: `Observer ${task.id}`, avatar: '🤖', description: 'Offline observer',
       capabilities: [], systemPrompt: 'Report one observation.', modelProvider: 'openai', modelId: 'fixture-model',
-      toolNames: ['report_task_result', 'fs_write'], skillIds: [], apiKey: 'fixture-not-a-credential' })
+      toolNames: ['report_task_result', 'fs_write', 'ask_user'], skillIds: [], apiKey: 'fixture-not-a-credential' })
     const worker: Worker = { ...options, id: task.id, finish: deferred(), aborted: deferred() }
     workers.set(task.id, worker)
     adapter.workers.set(agent.id, worker)
@@ -215,6 +223,156 @@ async function started(fixture: Scenario, ids: string[]) {
 function terminal(fixture: Scenario, id: string) {
   return fixture.events.filter((event) => event.type === 'dispatch.end' && event.taskId === id)
 }
+
+async function stoppedReview() {
+  const fixture = await scenario([{ id: 'inspect' }], {}, { manualReview: true })
+  const draft = await review(fixture)
+  pending.revise(draft.id, 'Keep the original index.')
+  const original = await review(fixture)
+  // Exercise the on-disk state left by process loss without keeping an orphan Promise in this test.
+  pending.reject(original.id)
+  await fixture.ended.promise
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const { dispatchReviews, agentRuns } = client.schema
+  client.db.update(agentRuns).set({ status: 'running', finishedAt: null }).where(eq(agentRuns.id, original.runId)).run()
+  client.db.update(dispatchReviews).set({ ownerPid: 2147483647, status: 'pending' })
+    .where(eq(dispatchReviews.id, original.id)).run()
+  fixture.events.length = 0
+  return { fixture, original }
+}
+
+describe('Dispatch journal and decisions', () => {
+  it('yields a slot during ask_user and reacquires it before the answer is returned', async () => {
+    const { pendingQuestions } = await import('./pending-questions')
+    const ids = ['A', 'B', 'C', 'D', 'E']
+    const fixture = await scenario(ids.map(id => ({ id })), {}, { manualReview: true })
+    const a = fixture.workers.get('A')!
+    a.ask = true
+    expect(pending.approve((await review(fixture)).id).ok).toBe(true)
+    await started(fixture, ids)
+    const [question] = pendingQuestions.listByConversation(fixture.conversationId)
+    expect(question.runId).toBe(a.input?.runId)
+    pendingQuestions.answer(question.id, { 'Continue?': { selectedLabels: ['Yes'] } })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(a.answered).toBeUndefined()
+    fixture.workers.get('B')!.finish.resolve()
+    await vi.waitFor(() => expect(a.answered).toBe(true))
+    for (const worker of fixture.workers.values()) worker.finish.resolve()
+    expect((await fixture.ended.promise).status).toBe('complete')
+    const { dispatchAttempts } = client.schema
+    const rows = client.db.select().from(dispatchAttempts).where(eq(dispatchAttempts.parentRunId, fixture.rootId!)).all()
+    expect(rows).toHaveLength(5)
+    expect(rows.every(r => r.status === 'complete' && r.finishedAt && r.round === 1 && r.attempt === 1)).toBe(true)
+    expect(JSON.stringify(rows)).not.toContain('fixture-not-a-credential')
+  })
+
+  it('cleans up interrupted questions without leaking the slot', async () => {
+    const { pendingQuestions } = await import('./pending-questions')
+    const fixture = await scenario([{ id: 'pause' }], { ask: true })
+    await started(fixture, ['pause'])
+    expect(pendingQuestions.listByConversation(fixture.conversationId)).toHaveLength(1)
+    await conversations.abortRun(fixture.rootId!)
+    expect((await fixture.ended.promise).status).toBe('aborted')
+    expect(pendingQuestions.listByConversation(fixture.conversationId)).toHaveLength(0)
+    const next = await scenario(['A', 'B', 'C', 'D'].map(id => ({ id })))
+    await started(next, ['A', 'B', 'C', 'D'])
+  })
+
+  it('cancels an answered child queued to resume without requiring another task to finish', async () => {
+    const { pendingQuestions } = await import('./pending-questions')
+    const ids = ['A', 'B', 'C', 'D', 'E']
+    const fixture = await scenario(ids.map(id => ({ id })), {}, { manualReview: true })
+    const worker = fixture.workers.get('A')!
+    worker.ask = true
+    expect(pending.approve((await review(fixture)).id).ok).toBe(true)
+    await started(fixture, ids)
+    const [question] = pendingQuestions.listByConversation(fixture.conversationId)
+    pendingQuestions.answer(question.id, { 'Continue?': { selectedLabels: ['Yes'] } })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(worker.answered).toBeUndefined()
+    expect(await conversations.abortRun(question.runId)).toBe(true)
+    await vi.waitFor(() => expect(terminal(fixture, 'A')).toEqual([expect.objectContaining({ status: 'aborted' })]))
+    for (const id of ids.slice(1)) expect(terminal(fixture, id)).toEqual([])
+  })
+
+  it('restores the first decision once, preserves feedback and never reruns planning on approval', async () => {
+    const { restoreDispatchReviews } = await import('./agent-runner')
+    const { fixture, original } = await stoppedReview()
+    restoreDispatchReviews(fixture.conversationId)
+    restoreDispatchReviews(fixture.conversationId)
+    const restored = pending.listByConversation(fixture.conversationId)[0]
+    expect(restored).toMatchObject({ recovered: true, runId: original.runId })
+    expect(restored.id).not.toBe(original.id)
+    expect(pending.approve(original.id).ok).toBe(false)
+    expect(adapter.active).toBe(0)
+    expect(fixture.events.some(e => e.type === 'run.start')).toBe(false)
+    expect(pending.approve(restored.id).ok).toBe(true)
+    expect(pending.approve(restored.id).ok).toBe(false)
+    await started(fixture, ['inspect'])
+    const worker = fixture.workers.get('inspect')!
+    expect(worker.input?.prompt).toContain('Keep the original index.')
+    expect(adapter.planPrompts).toHaveLength(2)
+    worker.finish.resolve()
+    await vi.waitFor(() => expect(fixture.events.some(e =>
+      e.type === 'run.end' && e.runId === original.runId && e.status === 'complete')).toBe(true))
+    const { finishAttempt } = await import('./dispatch-journal')
+    expect(finishAttempt(worker.input!.runId, { status: 'failed', error: 'late' })).toBe(false)
+  })
+
+  it('refuses stale project approval and marks interrupted remediation without replay', async () => {
+    const { restoreDispatchReviews } = await import('./agent-runner')
+    const { fixture, original } = await stoppedReview()
+    const { agentRuns, dispatchReviews } = client.schema
+    await conversations.setConversationApprovalMode(fixture.conversationId, 'review')
+    restoreDispatchReviews(fixture.conversationId)
+    expect(pending.listByConversation(fixture.conversationId)).toEqual([])
+    const lookup = () => client.db.select().from(agentRuns).where(eq(agentRuns.id, original.runId)).get()
+    expect(lookup()?.status).toBe('aborted')
+    const next = await stoppedReview()
+    client.db.update(dispatchReviews).set({ round: 2 }).where(eq(dispatchReviews.id, next.original.id)).run()
+    restoreDispatchReviews(next.fixture.conversationId)
+    expect(pending.listByConversation(next.fixture.conversationId)).toEqual([])
+    expect(adapter.active).toBe(0)
+  })
+
+  it('rechecks the recovered scope on approval and revision, before saving feedback', async () => {
+    const { restoreDispatchReviews } = await import('./agent-runner')
+    const { fixture } = await stoppedReview()
+    const { conversationId } = fixture
+    restoreDispatchReviews(conversationId)
+    const { id } = await review(fixture)
+    const { messages } = client.schema
+    const persisted = () => client.db.select().from(messages).where(eq(messages.conversationId, conversationId)).all()
+    const before = persisted()
+    await conversations.setConversationApprovalMode(conversationId, 'review')
+    expect(pending.approve(id).ok).toBe(false)
+    expect((await conversations.reviseDispatchPlan({ conversationId, planId: id, feedback: 'Try again' })).ok).toBe(false)
+    expect(persisted()).toEqual(before)
+    expect(pending.reject(id)).toBe(true)
+    await vi.waitFor(() => expect(fixture.events.some(e => e.type === 'run.end')).toBe(true))
+    expect(adapter.active).toBe(0)
+  })
+
+  it('interrupts a lost execution without replaying it and cascades its journal on deletion', async () => {
+    const { restoreDispatchReviews } = await import('./agent-runner')
+    const { beginAttempt, finishAttempt } = await import('./dispatch-journal')
+    const { fixture, original } = await stoppedReview()
+    const { agentRuns, dispatchAttempts, dispatchReviews } = client.schema
+    const parentRunId = original.runId
+    client.db.update(dispatchReviews).set({ status: 'approved' }).where(eq(dispatchReviews.id, original.id)).run()
+    const id = parentRunId + '-lost'
+    beginAttempt({ id, parentRunId, round: 1, taskId: 'inspect', attempt: 1, agentId: original.plan[0].agentId })
+    restoreDispatchReviews(fixture.conversationId)
+    const attempt = () => client.db.select().from(dispatchAttempts).where(eq(dispatchAttempts.id, id)).get()
+    expect(attempt()?.status).toBe('interrupted')
+    expect(finishAttempt(id, { status: 'complete' })).toBe(false)
+    expect(pending.listByConversation(fixture.conversationId)).toHaveLength(0)
+    expect(adapter.active).toBe(0)
+    client.db.delete(agentRuns).where(eq(agentRuns.id, parentRunId)).run()
+    expect(attempt()).toBeUndefined()
+    expect(client.db.select().from(dispatchReviews).where(eq(dispatchReviews.parentRunId, parentRunId)).all()).toEqual([])
+  })
+})
 
 describe('AgentRunner DAG scheduling through real conversation services', () => {
   it('keeps the trigger beyond recent history and only carries revisions from approved plans', async () => {

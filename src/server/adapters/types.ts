@@ -51,6 +51,10 @@ export interface AdapterInput {
 
   /** Trusted callback installed only for an isolated Custom run. */
   executeIsolatedTool?: ExecuteIsolatedTool
+  /** The Runner enables conversation-scoped handlers only for dispatched project copies. */
+  isolatedDispatch?: boolean
+  /** Recheck a host dispatch after a user decision, without granting additional tools. */
+  authorizeDispatch?: () => boolean
 
   /** Only the Runner's automatic single-agent delivery plan can enable progress notes. */
   fileTaskPlan?: FileDeliveryPlan

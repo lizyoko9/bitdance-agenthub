@@ -25,6 +25,7 @@ class PendingQuestionsStore {
     agentId: string
     runId: string
     questions: AskUserQuestionItem[]
+    resolver?: PendingEntry['resolver']
   }): PendingQuestion {
     const id = newPendingQuestionId()
     const question: PendingQuestion = {
@@ -35,7 +36,7 @@ class PendingQuestionsStore {
       questions: args.questions,
       createdAt: Date.now(),
     }
-    this.map.set(id, { question, resolver: null })
+    this.map.set(id, { question, resolver: args.resolver ?? null })
 
     eventBus.publish({
       type: 'ask_user.pending',
@@ -45,14 +46,6 @@ class PendingQuestionsStore {
     })
 
     return question
-  }
-
-  attachResolver(
-    id: string,
-    resolver: (answers: Record<string, AskUserAnswer> | null) => void,
-  ): void {
-    const entry = this.map.get(id)
-    if (entry) entry.resolver = resolver
   }
 
   get(id: string): PendingQuestion | undefined {

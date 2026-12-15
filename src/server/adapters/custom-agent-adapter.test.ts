@@ -114,6 +114,20 @@ describe('Custom adapter optional request policy', () => {
     }))
   })
 
+  it('rechecks host authorization when execution resumes after publishing a tool call', async () => {
+    fetchMock.mockResolvedValueOnce(toolResponse())
+    let authorized = true
+    const args = input({ toolNames: ['bash'], authorizeDispatch: () => authorized })
+    const run = async () => {
+      for await (const event of new CustomAgentAdapter().stream(args, new AbortController().signal)) {
+        if (event.type === 'tool.call') authorized = false
+      }
+    }
+    await expect(run()).rejects.toThrow('Dispatch workspace or permissions changed')
+    expect(tools.execute).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
   it('rejects the seventh tool before publishing or executing it and retains usage', async () => {
     fetchMock.mockImplementation(async () => toolResponse())
     const events: StreamEvent[] = []

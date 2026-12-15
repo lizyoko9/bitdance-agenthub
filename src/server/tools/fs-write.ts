@@ -62,6 +62,9 @@ export const fsWriteTool: ToolDef = {
       where: eq(schema.conversations.id, ctx.conversationId),
     })
     const mode = conv?.fsWriteApprovalMode ?? 'review'
+    if (ctx.authorizeDispatch && !ctx.authorizeDispatch()) {
+      return { ok: false, error: 'Dispatch workspace or permissions changed' }
+    }
 
     // Auto 模式：直接写
     if (mode === 'auto') {
@@ -98,6 +101,7 @@ export const fsWriteTool: ToolDef = {
       oldContent: readIfExists(workspace, parsed.data.path),
       newContent: parsed.data.content,
       workspace,
+      authorizeDispatch: ctx.authorizeDispatch,
     })
 
     const decision = await new Promise<{ applied: boolean }>((resolve) => {
@@ -115,6 +119,9 @@ export const fsWriteTool: ToolDef = {
     })
 
     if (!decision.applied) {
+      if (ctx.authorizeDispatch && !ctx.authorizeDispatch()) {
+        return { ok: false, error: 'Dispatch workspace or permissions changed' }
+      }
       return { ok: false, error: 'User rejected the file change' }
     }
 

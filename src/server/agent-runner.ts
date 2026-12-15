@@ -66,13 +66,18 @@ import {
   type ReplanTaskView,
 } from './dispatch-plan'
 import { runDispatchDag } from './dispatch-dag-scheduler'
+import { reserveDispatchWorkspace, type DispatchWorkspace } from './dispatch-workspace'
+import { DispatchSlot } from './dispatch-slot'
+import {
+  abandonedReviews, beginAttempt, finishAttempt, interruptReview, reclaimReview, resolveReview, reviewContext, saveReview,
+} from './dispatch-journal'
 import { DispatchRevisions, escapeXml, renderTaskProgress, xmlAttr, type CommandCheck } from './dispatch-task-context'
 import { detectOverlapConflicts, type TaskExecutionWrites } from './dispatch-overlap-conflicts'
 import { evidenceGatesEnabled } from './eval-flags'
 import { eventBus } from './event-bus'
 import { captureFileDeliveryBaseline, checkFileDelivery } from './file-delivery-check'
 import { selectFileDeliveryPlan, selectOrdinaryDelivery, type FileDeliveryPlan } from './file-delivery-plan'
-import { newArtifactId, newMessageId, newRunId } from './ids'
+import { newArtifactId, newMessageId, newPendingDispatchPlanId, newRunId } from './ids'
 import {
   ISOLATED_WORKSPACE_PATH,
   ISOLATED_WORKSPACE_TOOLS,
@@ -111,6 +116,7 @@ import { assertPathWithinWorkspace, getEffectiveCwd } from './workspace-utils'
  */
 
 export interface RunArgs {
+  dispatchWorkspace?: DispatchWorkspace
   agentId: string
   conversationId: string
   triggerMessageId: string
@@ -262,8 +268,13 @@ const MAX_CHILD_TASK_ATTEMPTS = 4
 const DEFAULT_VERIFICATION_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_PREPARE_TIMEOUT_MS = 10 * 60_000
 
-const activeRuns = new Map<string, AbortController>()
-const subAgentRunSemaphore = new Semaphore(MAX_CONCURRENT_SUB_AGENT_RUNS)
+// The message, approval and cancellation routes can be separate Next bundles.
+const runtime = globalThis as typeof globalThis & {
+  __agenthubActiveRuns?: Map<string, AbortController>
+  __agenthubChildSlots?: Semaphore
+}
+const activeRuns = runtime.__agenthubActiveRuns ??= new Map<string, AbortController>()
+const subAgentRunSemaphore = runtime.__agenthubChildSlots ??= new Semaphore(MAX_CONCURRENT_SUB_AGENT_RUNS)
 const DELIVERY_DRAFT_TIMEOUT_MS = 45_000
 const MAX_DELIVERY_DRAFT_EXCERPT_BYTES = 16 * 1024
 const MAX_DELIVERY_DRAFT_REQUEST_BYTES = 128 * 1024
@@ -453,6 +464,7 @@ async function executeRun(
   }
 
   try {
+    args.dispatchWorkspace?.check(agent, workspace)
     if (args.isolatedWorkspaceBinding || triggerMessage.isolatedWorkspaceBinding || args.isolatedToolProfile !== undefined) {
       const { result, files } = await executeIsolatedRun(runId, signal, args, agent, workspace, triggerMessage, prompt)
       return await finalize(runId, args, signal.aborted ? 'aborted' : 'complete', result, undefined, true, { files })
@@ -876,6 +888,13 @@ async function executeSimpleRun(
   const input = await buildAdapterInput(
     args, agent, runId, prompt, workspace, toolNames, args.overrideSystemPrompt, attachments,
   )
+  const copy = args.dispatchWorkspace?.copy
+  if (copy) {
+    input.isolatedDispatch = true
+    input.executeIsolatedTool = (name, data, toolSignal) => copy.execute(runId, name, data, toolSignal)
+  } else if (args.dispatchWorkspace && adapter instanceof CustomAgentAdapter) {
+    input.authorizeDispatch = args.dispatchWorkspace.authorize
+  }
   if (filePlan) input.fileTaskPlan = filePlan
   const stream = adapter instanceof CustomAgentAdapter && prepareCorrection
     ? adapter.stream(input, signal, prepareCorrection)
@@ -908,6 +927,7 @@ async function executeOrchestratorRun(
   workspace: WorkspaceRow,
   userPrompt: string,
   attachments: AdapterAttachment[],
+  restored?: { plan: DispatchPlanItem[]; feedback: string[]; decision: PlanReviewOutcome },
 ): Promise<RunExecutionResult> {
   const conv = await db.query.conversations.findFirst({
     where: eq(schema.conversations.id, args.conversationId),
@@ -943,18 +963,13 @@ async function executeOrchestratorRun(
             renderTaskProgress([...planItemsById.values()], mergedResults, evidenceGatesEnabled()),
           ].filter(Boolean).join('\n')
 
-    const { plan: initialPlan, planRun } = await runPlanStage(
-      args,
-      agent,
-      runId,
-      workspace,
-      userPrompt,
-      otherAgents,
-      round === 1 ? attachments : [],
-      signal,
-      replanContext,
-      [...planItemsById.values()],
-    )
+    const resumed = round === 1 ? restored : undefined
+    const { plan: initialPlan, planRun } = resumed
+      ? { plan: resumed.plan, planRun: emptyRunExecutionResult() }
+      : await runPlanStage(
+          args, agent, runId, workspace, userPrompt, otherAgents,
+          round === 1 ? attachments : [], signal, replanContext, [...planItemsById.values()],
+        )
     allArtifactIds.push(...planRun.artifactIds)
     allOutputMessageIds.push(...planRun.outputMessageIds)
     Object.assign(allOutputArtifacts, planRun.outputArtifacts)
@@ -975,10 +990,13 @@ async function executeOrchestratorRun(
     // ─── REVIEW (gate) ─── 审批：批准 / 拒绝 / 自然语言修改。修改 → Orchestrator 重排后再次入 gate。
     let plan = initialPlan
     const draft = new DispatchRevisions()
+    for (const entry of resumed?.feedback ?? []) draft.add(entry)
+    let decision = resumed?.decision
     let approvedPlan: DispatchPlanItem[] | null = null
     let reviewing = true
     while (reviewing) {
-      const outcome = await waitForDispatchPlanReview({
+      const outcome = decision ?? await waitForDispatchPlanReview({
+        round, feedback: draft.feedback(),
         conversationId: args.conversationId,
         agentId: agent.id,
         runId,
@@ -988,6 +1006,7 @@ async function executeOrchestratorRun(
         resolvedExternalTasks: [...planItemsById.values()],
         signal,
       })
+      decision = undefined
       if (outcome.kind === 'approve') {
         approvedPlan = outcome.plan
         revisions.accept(draft)
@@ -1041,6 +1060,7 @@ async function executeOrchestratorRun(
 
     // ─── EXECUTE (DAG) ───
     const { results, conflicts } = await executeDag(approvedPlan, {
+      round,
       parentRunId: runId,
       conversationId: args.conversationId,
       triggerMessageId: args.triggerMessageId,
@@ -1206,7 +1226,73 @@ function compileAndValidateDispatchPlan(
   return plan
 }
 
+/** Re-create only a human decision boundary. No adapter runs during recovery. */
+export function restoreDispatchReviews(conversationId: string): void {
+  for (const row of abandonedReviews(conversationId)) {
+    const runId = row.parentRunId
+    if (activeRuns.has(runId)) continue
+    const read = () => {
+      const state = reviewContext(runId)
+      if (!state || state.request.conversationId !== conversationId ||
+        state.fingerprint(row.plan, row.feedback) !== row.fingerprint) throw new Error('计划或项目已变化，无法继续。')
+      return state
+    }
+    if (row.status !== 'pending' || row.round !== 1 || !row.fingerprint) {
+      interruptReview(row)
+      continue
+    }
+    let state: ReturnType<typeof read>
+    let plan: DispatchPlanItem[]
+    try {
+      state = read()
+      plan = compileAndValidateDispatchPlan(parseDispatchPlanToolArgs({ tasks: row.plan }), state.agents, state.agent.id)
+    } catch {
+      interruptReview(row)
+      continue
+    }
+    const id = newPendingDispatchPlanId()
+    if (!reclaimReview(row, id)) continue
+    const args: RunArgs = { conversationId, agentId: state.agent.id, triggerMessageId: state.request.id }
+    const controller = new AbortController()
+    const { signal } = controller
+    const cancel = () => pendingDispatchPlans.cancel(id)
+    activeRuns.set(runId, controller)
+    signal.addEventListener('abort', cancel, { once: true })
+    const resume = async (decision: PlanReviewOutcome) => {
+      signal.removeEventListener('abort', cancel)
+      const { agent, request, workspace } = state
+      try {
+        if (decision.kind !== 'reject') publish({
+          type: 'run.start', conversationId, runId, agentId: agent.id,
+          timestamp: Date.now(), triggerMessageId: request.id,
+        })
+        const result = decision.kind === 'reject' ? emptyRunExecutionResult() : await executeOrchestratorRun(
+          runId, signal, args, agent, workspace, extractTextFromParts(request.parts), [],
+          { plan, feedback: row.feedback, decision },
+        )
+        await finalize(runId, args, signal.aborted ? 'aborted' : 'complete', result)
+      } catch (error) {
+        await finalize(runId, args, signal.aborted ? 'aborted' : 'failed', emptyRunExecutionResult(),
+          error instanceof Error ? error.message : '恢复计划执行失败。')
+      } finally {
+        activeRuns.delete(runId)
+      }
+    }
+    pendingDispatchPlans.register({
+      id, conversationId, runId, agentId: args.agentId, plan, recovered: true,
+      validator: approved => {
+        state = read()
+        return compileAndValidateDispatchPlan(approved, state.agents, state.agent.id)
+      },
+      decide: (status, save) => resolveReview(id, status, save),
+      resolver: decision => { void resume(decision).catch(error => console.error('[dispatch] recovery failed', error)) },
+    })
+  }
+}
+
 async function waitForDispatchPlanReview(args: {
+  round: number
+  feedback: string[]
   conversationId: string
   agentId: string
   runId: string
@@ -1216,42 +1302,33 @@ async function waitForDispatchPlanReview(args: {
   resolvedExternalTasks?: readonly DispatchPlanItem[]
   signal: AbortSignal
 }): Promise<PlanReviewOutcome> {
-  const pending = pendingDispatchPlans.register({
-    conversationId: args.conversationId,
-    agentId: args.agentId,
-    runId: args.runId,
-    plan: args.plan,
-    validator: (plan) =>
-      compileAndValidateDispatchPlan(
-        plan,
-        args.availableAgents,
-        args.orchestratorAgentId,
-        args.resolvedExternalTasks ?? [],
-      ),
-  })
-
+  const id = newPendingDispatchPlanId()
   return new Promise((resolve) => {
-    let settled = false
-    const finish = (outcome: PlanReviewOutcome) => {
-      if (settled) return
-      settled = true
-      args.signal.removeEventListener('abort', onAbort)
-      resolve(outcome)
-    }
-    const onAbort = () => {
-      pendingDispatchPlans.cancel(pending.id)
-    }
-
-    pendingDispatchPlans.attachResolver(pending.id, finish)
-    if (args.signal.aborted) {
-      pendingDispatchPlans.cancel(pending.id)
-      return
-    }
-    args.signal.addEventListener('abort', onAbort, { once: true })
+    const onAbort = () => pendingDispatchPlans.cancel(id)
+    pendingDispatchPlans.register({
+      id,
+      persist: item => saveReview(item, args.round, args.feedback),
+      decide: (outcome, save) => resolveReview(id, outcome, save),
+      resolver: outcome => {
+        args.signal.removeEventListener('abort', onAbort)
+        resolve(outcome)
+      },
+      conversationId: args.conversationId,
+      agentId: args.agentId,
+      runId: args.runId,
+      plan: args.plan,
+      validator: plan => compileAndValidateDispatchPlan(
+        plan, args.availableAgents, args.orchestratorAgentId, args.resolvedExternalTasks ?? [],
+      ),
+    })
+    if (!pendingDispatchPlans.get(id)) return
+    if (args.signal.aborted) onAbort()
+    else args.signal.addEventListener('abort', onAbort, { once: true })
   })
 }
 
 interface DagContext {
+  round: number
   requestText: string
   approvedRevisions: string
   parentRunId: string
@@ -1296,7 +1373,10 @@ async function executeDag(
       taskRuns.set(taskId, runs)
     },
     async drainTask(taskId) {
-      await Promise.allSettled((taskRuns.get(taskId) ?? []).map((id) => ownedRuns.get(id)!))
+      const ids = taskRuns.get(taskId) ?? []
+      await Promise.allSettled(ids.map(id => ownedRuns.get(id)!))
+      const last = ids.at(-1)
+      if (last) finishAttempt(last, { status: 'aborted', error: '执行中断，未获得完整的验收回执。' })
     },
   }
   let results: Map<string, DispatchTaskResult> | undefined
@@ -1384,12 +1464,15 @@ async function runChildTask(
     return result
   }
 
-  let release: (() => void) | null = null
+  const slot = new DispatchSlot(signal => subAgentRunSemaphore.acquire(signal), ctx.signal)
+  let access: DispatchWorkspace | undefined
   try {
-    release = await subAgentRunSemaphore.acquire(ctx.signal)
-  } catch {
-    const result = abortedBeforeStartTaskResult(task, 'Aborted while waiting for sub-agent concurrency slot')
-    return result
+    access = await reserveDispatchWorkspace(task, plan, ctx.workspace, ctx.signal)
+    await slot.resume()
+  } catch (error) {
+    access?.release?.()
+    if (ctx.signal.aborted) return abortedBeforeStartTaskResult(task, 'Aborted while waiting for workspace or concurrency slot')
+    return { ...abortedBeforeStartTaskResult(task, String(error)), status: 'failed' }
   }
 
   ctx.taskStarted(task.id)
@@ -1417,7 +1500,13 @@ async function runChildTask(
       const prompt = continuationContext
         ? buildContinuationPrompt(basePrompt, task, attempt, continuationContext)
         : basePrompt
-      const attemptEvaluation = await runChildTaskAttempt(task, prompt, ctx)
+      try {
+        await access.copy?.start(ctx.signal)
+      } catch (error) {
+        const result = abortedBeforeStartTaskResult(task, `Isolated workspace unavailable: ${String(error)}`)
+        return { ...result, status: ctx.signal.aborted ? 'aborted' : 'failed', runIds: attemptRunIds }
+      }
+      const attemptEvaluation = await runChildTaskAttempt(task, prompt, ctx, slot, attempt, access)
       if (attemptEvaluation.rawResult.runId) attemptRunIds.push(attemptEvaluation.rawResult.runId)
       mergeRunExecutionResult(aggregate, attemptEvaluation.rawResult)
       mergeRunToolEvidence(aggregateEvidence, attemptEvaluation.evidence)
@@ -1434,6 +1523,22 @@ async function runChildTask(
         evidence: cloneRunToolEvidence(aggregateEvidence),
       }
 
+      let mergeFailed = false
+      if (currentEvaluation.result.status === 'complete' && access.copy) {
+        try {
+          aggregateEvidence.fileWrites = await access.copy.apply(
+            currentEvaluation.result.runId!, ctx.signal, task, currentEvaluation.result.taskReport,
+          )
+          currentEvaluation.evidence = cloneRunToolEvidence(aggregateEvidence)
+        } catch (error) {
+          mergeFailed = true
+          currentEvaluation.result = {
+            ...currentEvaluation.result,
+            status: ctx.signal.aborted ? 'aborted' : 'failed',
+            error: error instanceof Error ? error.message : String(error),
+          }
+        }
+      }
       if (currentEvaluation.result.status === 'complete') {
         const projectArtifactId = await maybeCreateProjectArtifact({
           evidence: aggregateEvidence,
@@ -1459,13 +1564,14 @@ async function runChildTask(
       }
 
       lastEvaluation = currentEvaluation
+      if (currentEvaluation.result.runId) finishAttempt(currentEvaluation.result.runId, currentEvaluation.result)
 
       if (currentEvaluation.result.status === 'complete') {
         return mergeAttemptAggregate(currentEvaluation.result, aggregate)
       }
 
       if (
-        currentEvaluation.result.status === 'aborted' ||
+        mergeFailed || currentEvaluation.result.status === 'aborted' ||
         currentEvaluation.result.taskReport?.status === 'blocked'
       ) {
         return mergeAttemptAggregate(currentEvaluation.result, aggregate)
@@ -1497,9 +1603,17 @@ async function runChildTask(
     ctx.taskFailed(error)
     throw error
   } finally {
-    await ctx.drainTask(task.id)
-    ctx.taskFinished(task.id)
-    release?.()
+    try {
+      try {
+        await ctx.drainTask(task.id)
+      } finally {
+        await access.copy?.close()
+      }
+    } finally {
+      ctx.taskFinished(task.id)
+      slot.close()
+      access.release?.()
+    }
   }
 }
 
@@ -1563,8 +1677,12 @@ async function runChildTaskAttempt(
   task: DispatchPlanItem,
   prompt: string,
   ctx: ChildDagContext,
+  slot: DispatchSlot,
+  attempt: number,
+  dispatchWorkspace: DispatchWorkspace,
 ): Promise<Omit<ChildAttemptEvaluation, 'result'>> {
   const { runId: childRunId, promise } = AgentRunner.run({
+    dispatchWorkspace,
     agentId: task.agentId,
     conversationId: ctx.conversationId,
     triggerMessageId: ctx.triggerMessageId,
@@ -1575,6 +1693,11 @@ async function runChildTaskAttempt(
   })
 
   ctx.trackRun(task.id, childRunId, promise)
+  slot.bind(childRunId)
+  beginAttempt({
+    id: childRunId, parentRunId: ctx.parentRunId, taskId: task.id,
+    round: ctx.round, attempt, agentId: task.agentId,
+  })
 
   publish({
     type: 'dispatch.start',
@@ -1592,7 +1715,7 @@ async function runChildTaskAttempt(
   const verificationResults =
     raw.status === 'aborted' || !evidenceGatesEnabled()
       ? []
-      : await runRequiredCommands(task, childRunId, ctx, commandChecks)
+      : await runRequiredCommands(task, childRunId, ctx, commandChecks, dispatchWorkspace)
   const evidence = getRunToolEvidence(childRunId)
   return { rawResult: { ...raw, commandChecks }, evidence, verificationResults }
 }
@@ -1670,20 +1793,36 @@ async function runRequiredCommands(
   runId: string,
   ctx: DagContext,
   checks: CommandCheck[],
+  access: DispatchWorkspace,
 ): Promise<VerificationCommandResult[]> {
   if (!task.requiredCommands || task.requiredCommands.length === 0) return []
+
+  if (access.copy) {
+    const results: VerificationCommandResult[] = []
+    for (const [index, required] of task.requiredCommands.entries()) {
+      const command = { ...required, timeoutMs: required.timeoutMs ?? DEFAULT_VERIFICATION_TIMEOUT_MS }
+      const result = await access.copy.execute(runId, 'bash', command, ctx.signal).catch((error: unknown) => ({
+        ok: false as const, error: error instanceof Error ? error.message : String(error),
+      }))
+      const verification = toVerificationCommandResult(result, command, false)
+      results.push(verification)
+      if (result.ok) checks[index] = verification.ok ? 'succeeded' : 'failed'
+      else break
+    }
+    return results
+  }
 
   const workspace = await db.query.workspaces.findFirst({
     where: eq(schema.workspaces.conversationId, ctx.conversationId),
   })
-  if (!workspace) {
+  if (!workspace || !access.authorize()) {
     return [
       {
         command: '(required commands)',
         exitCode: null,
         timedOut: false,
         ok: false,
-        error: 'Workspace not found',
+        error: 'Workspace not found or dispatch permissions changed',
       },
     ]
   }
@@ -1720,6 +1859,7 @@ async function runRequiredCommands(
         task,
         runId,
         ctx,
+        access,
         true,
       )
       results.push(prepareResult)
@@ -1737,6 +1877,7 @@ async function runRequiredCommands(
         task,
         runId,
         ctx,
+        access,
         false,
       )
       results.push(commandResult)
@@ -1768,8 +1909,13 @@ async function runSupervisorCommand(
   task: DispatchPlanItem,
   runId: string,
   ctx: DagContext,
+  access: DispatchWorkspace,
   prepare: boolean,
 ): Promise<{ verification: VerificationCommandResult; hasReceipt: boolean }> {
+  if (!access.authorize()) {
+    const denied = { ok: false as const, error: 'Dispatch workspace or permissions changed' }
+    return { verification: toVerificationCommandResult(denied, command, prepare), hasReceipt: false }
+  }
   const result = await executeBashCommand(
     { ...command, evidenceKind: prepare ? 'prepare' : 'verification' },
     {
@@ -1778,6 +1924,7 @@ async function runSupervisorCommand(
       agentId: task.agentId,
       runId,
       abortSignal: ctx.signal,
+      authorizeDispatch: access.authorize,
     },
   )
 
@@ -1901,7 +2048,8 @@ function bindProjectExpectedOutput(
 
   const outputArtifacts = { ...result.outputArtifacts }
   for (const output of projectOutputs) {
-    outputArtifacts[output.id] ??= projectArtifactId
+    // A self-reported output key cannot substitute a document for the Hub's actual project receipt.
+    outputArtifacts[output.id] = projectArtifactId
   }
   return { ...result, outputArtifacts }
 }
@@ -2663,7 +2811,7 @@ async function buildAdapterInput(
   systemPromptOverride: string | undefined,
   attachments: AdapterAttachment[],
 ): Promise<AdapterInput> {
-  const isolated = Boolean(args.isolatedWorkspaceBinding)
+  const isolated = Boolean(args.isolatedWorkspaceBinding || args.dispatchWorkspace?.copy)
   const effectiveCwd = isolated ? ISOLATED_WORKSPACE_PATH : getEffectiveCwd(workspace)
   const baseSystemPrompt = systemPromptOverride ?? agent.systemPrompt
   const workspaceContext = isolated
@@ -2684,7 +2832,7 @@ async function buildAdapterInput(
   // - claude-code：解析后交给 SDK 原生渐进披露（adapter 物化 .claude/skills + options.skills），不注入文本。
   // - custom / codex / mock：catalog + 短 skill 内联 文本注入；custom/codex 提供 load_skill 按需取长 skill。
   // 接在工具指导之后、历史预算计算之前（计入 promptEstimate，让历史相应压缩）。缺失/禁用 id 静默跳过。
-  const effectiveSkills = isolated ? [] : await resolveEffectiveSkills({ skillIds: agent.skillIds }).catch((err) => {
+  const effectiveSkills = args.isolatedWorkspaceBinding ? [] : await resolveEffectiveSkills({ skillIds: agent.skillIds }).catch((err) => {
     console.warn('[agent-runner] skill resolve failed; continuing without skills', err)
     return [] as Awaited<ReturnType<typeof resolveEffectiveSkills>>
   })

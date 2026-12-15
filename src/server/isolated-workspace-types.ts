@@ -31,3 +31,8 @@ export type ExecuteIsolatedTool = (name: IsolatedWorkspaceTool, args: unknown, s
 export function isIsolatedWorkspaceTool(name: string): name is IsolatedWorkspaceTool {
   return ISOLATED_WORKSPACE_TOOLS.some((tool) => tool === name)
 }
+
+// Only these conversation-scoped handlers may run outside the worker for a dispatched copy.
+export function isDispatchConversationTool(name: string): boolean {
+  return ['report_task_result', 'ask_user', 'read_artifact', 'write_artifact', 'read_attachment', 'load_skill'].includes(name)
+}
