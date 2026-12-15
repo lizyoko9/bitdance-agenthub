@@ -11,7 +11,7 @@ import { Card } from '@/components/ui/card'
 import { approvePendingDispatchPlan, rejectPendingDispatchPlan } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import type { DispatchState } from '@/stores/app-store'
-import { useAppStore } from '@/stores/app-store'
+import { useAppStore, usePendingQuestions } from '@/stores/app-store'
 import type { DispatchTaskStatus } from '@/shared/types'
 
 interface DispatchPlanCardProps {
@@ -23,6 +23,7 @@ export function DispatchPlanCard({ conversationId, dispatch }: DispatchPlanCardP
   if (dispatch.reviewStatus === 'pending' && dispatch.pendingPlanId) {
     return (
       <DispatchPlanReviewCard
+        key={dispatch.pendingPlanId}
         conversationId={conversationId}
         dispatch={dispatch}
         pendingPlanId={dispatch.pendingPlanId}
@@ -106,6 +107,12 @@ function DispatchPlanReviewCard({
           </div>
         </div>
 
+        {dispatch.recovered && (
+          <p className="text-xs leading-5 text-amber-800 dark:text-amber-200">
+            服务重启后已恢复这份计划。请重新核对，确认后才会开始执行。
+          </p>
+        )}
+
         {error && (
           <div className="rounded-md border border-destructive/30 bg-destructive/10 px-2 py-1.5 text-xs text-destructive">
             {error}
@@ -126,6 +133,7 @@ function DispatchPlanReviewCard({
 /** 计划任务行列表（只读展示，审批卡与执行卡共用）。 */
 function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
   const agents = useAppStore((s) => s.agents)
+  const questions = usePendingQuestions(dispatch.conversationId ?? null)
   return (
     <div className="space-y-1.5">
       {dispatch.plan.map((task, idx) => {
@@ -134,6 +142,14 @@ function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
             ? 'skipped'
             : (dispatch.taskStatus[task.id] ?? 'pending')
         const agent = agents[task.agentId]
+        const attempts = dispatch.taskAttempts?.[task.id] ?? 0
+        const waiting = status === 'running' && questions.some(q => q.runId === dispatch.childRunIds[task.id])
+        const blockedBy = status === 'pending' && dispatch.reviewStatus === 'approved'
+          ? task.dependsOn?.filter(id => dispatch.taskStatus[id] === 'running' || dispatch.taskStatus[id] === 'pending')
+          : undefined
+        const reason = waiting ? '等待你回答问题' : dispatch.taskReasons?.[task.id] ??
+          (blockedBy?.length ? `等待 ${blockedBy.join('、')} 完成` : undefined)
+        const working = status === 'running' && !reason
         const inputRefs = task.inputs?.map((input) => `${input.fromTaskId}.${input.outputId}`) ?? []
         const outputRefs =
           task.expectedOutputs?.map((output) => `${output.id}:${output.type}`) ?? []
@@ -146,7 +162,7 @@ function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
               'flex items-start gap-2 rounded-md border bg-card px-2 py-1.5 text-xs',
               'animate-in fade-in slide-in-from-left-2 fill-mode-both duration-300',
               'transition-[border-color,box-shadow,background-color] duration-300',
-              status === 'running' &&
+              (working || waiting) &&
                 'border-amber-300 bg-amber-50/40 ring-2 ring-amber-200/60 dark:bg-amber-950/20',
               status === 'complete' && 'border-emerald-200 dark:border-emerald-900/40',
               status === 'failed' && 'border-red-300',
@@ -154,21 +170,21 @@ function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
               status === 'skipped' && 'border-zinc-200 bg-muted/40 dark:border-zinc-800',
             )}
           >
-            <StatusIcon status={status} />
+            <StatusIcon status={status === 'running' && !working ? 'pending' : status} />
             {agent ? (
               <AgentAvatar
                 agent={agent}
                 size="xs"
                 className={cn(
                   'transition-transform',
-                  status === 'running' && 'scale-110 ring-2 ring-amber-300 ring-offset-1',
+                  working && 'scale-110 ring-2 ring-amber-300 ring-offset-1',
                 )}
               />
             ) : (
               <div className="size-5 shrink-0 rounded-full bg-muted" />
             )}
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium">{agent?.name ?? task.agentId}</span>
                 <span className="font-mono text-[10px] text-muted-foreground">{task.id}</span>
                 {task.dependsOn && task.dependsOn.length > 0 && (
@@ -176,9 +192,21 @@ function PlanTaskList({ dispatch }: { dispatch: DispatchState }) {
                     → {task.dependsOn.join(', ')}
                   </span>
                 )}
-                {status === 'running' && <TypingDots />}
+                {attempts > 0 && (
+                  <span className="text-[10px] text-muted-foreground">第 {attempts} 次尝试</span>
+                )}
+                {working && <TypingDots />}
               </div>
               <PlanTaskMarkdown>{task.task}</PlanTaskMarkdown>
+              {reason && (
+                <p className={cn(
+                  'mt-1 text-[11px] leading-4 wrap-anywhere text-muted-foreground',
+                  status === 'failed' && 'text-destructive',
+                  waiting && 'text-amber-800 dark:text-amber-200',
+                )}>
+                  {reason}
+                </p>
+              )}
               {(inputRefs.length > 0 || outputRefs.length > 0 || criteriaCount > 0) && (
                 <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-muted-foreground">
                   {inputRefs.length > 0 && (
@@ -255,6 +283,9 @@ function DispatchPlanReadOnlyCard({ dispatch }: { dispatch: DispatchState }) {
   const hasSkipped = displayStatuses.some((s) => s === 'skipped')
   const progress = total > 0 ? Math.round((done / total) * 100) : 0
   const rejected = dispatch.reviewStatus === 'rejected'
+  const active = dispatch.plan.some((task, i) =>
+    !isTerminalStatus(displayStatuses[i]) && !dispatch.taskReasons?.[task.id],
+  )
 
   return (
     <Card
@@ -268,7 +299,7 @@ function DispatchPlanReadOnlyCard({ dispatch }: { dispatch: DispatchState }) {
           {rejected ? (
             <Ban className="size-4 text-zinc-500" />
           ) : (
-            <Network className={cn('size-4 text-primary', !allDone && 'animate-pulse')} />
+            <Network className={cn('size-4 text-primary', active && 'animate-pulse')} />
           )}
           <div className="text-sm font-medium">
             {rejected ? '计划已取消' : '任务拆解'} · {total} 项

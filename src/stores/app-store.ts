@@ -29,12 +29,18 @@ export type { ConversationUsageTotal } from '@/shared/message-history'
 
 export interface DispatchState {
   runId: string                                    // Orchestrator 的 runId
+  conversationId?: string
+  planTimestamp?: number
   messageId: string                                // 触发 plan 的 Orchestrator message id
   plan: DispatchPlanItem[]
   taskStatus: Record<string, DispatchTaskStatus>
   childRunIds: Record<string, string>              // taskId → childRunId
+  taskAttempts?: Record<string, number>
+  seenChildRunIds?: string[]
+  taskReasons?: Record<string, string>
   reviewStatus?: 'pending' | 'approved' | 'rejected'
   pendingPlanId?: string
+  recovered?: boolean
 }
 
 type MessageHistoryMode = 'replace' | 'older' | 'newer'
@@ -185,6 +191,7 @@ interface AppState {
   setPendingDispatchPlansForConversation(
     conversationId: string,
     list: PendingDispatchPlan[],
+    beforeFetch?: Record<string, DispatchState>,
   ): void
 
   /** 高亮指定消息 1.5 秒（点击「引用」预览时的跳转反馈） */
@@ -205,7 +212,7 @@ interface AppState {
 }
 
 export const useAppStore = create<AppState>()(
-  immer((set) => ({
+  immer((set, get) => ({
     conversations: {},
     agents: {},
     messages: {},
@@ -256,6 +263,10 @@ export const useAppStore = create<AppState>()(
         for (const convId of Object.keys(s.pendingSkillInstallsByConv)) {
           if (convId !== s.activeConversationId) delete s.pendingSkillInstallsByConv[convId]
         }
+        for (const dispatch of Object.values(s.dispatchesByRunId)) {
+          if (dispatch.pendingPlanId) delete s.dispatchesByRunId[dispatch.runId]
+          else markUnconfirmedTasks(dispatch, '连接曾中断，尚未收到这一步的最新状态。')
+        }
         // run.end 可能丢在缺口里；快照不含 run 状态，宁可去掉「运行中」也不让它永远转圈
         for (const runs of Object.values(s.runsByConv)) {
           for (const runId of Object.keys(runs)) {
@@ -279,6 +290,9 @@ export const useAppStore = create<AppState>()(
         delete s.conversations[id]
         // 清理该会话所有消息
         evictMessageHistory(s, id)
+        for (const dispatch of Object.values(s.dispatchesByRunId)) {
+          if (dispatch.conversationId === id) delete s.dispatchesByRunId[dispatch.runId]
+        }
         delete s.runsByConv[id]
         delete s.replyTargetByConv[id]
         delete s.replyMessagePreviewByConv[id]
@@ -315,7 +329,7 @@ export const useAppStore = create<AppState>()(
           if (!existing || !areMessagesEquivalent(existing, m)) {
             s.messages[m.id] = m
           }
-          attachDispatchToMessageForRun(s.dispatchesByRunId, m.runId, m.id)
+          attachDispatchToMessageForRun(s, m)
         }
       }),
 
@@ -372,7 +386,7 @@ export const useAppStore = create<AppState>()(
           if ((mode === 'replace' || !residentSet.has(message.id)) && !changeAfterSnapshot(message.id)) {
             s.messages[message.id] = message
           }
-          attachDispatchToMessageForRun(s.dispatchesByRunId, message.runId, message.id)
+          attachDispatchToMessageForRun(s, message)
         }
         const nextIds = new Set([...keptRows, ...incoming])
         const hidden = s.messageHistoryLiveIdsByConv[conversationId] ?? []
@@ -421,7 +435,7 @@ export const useAppStore = create<AppState>()(
     upsertMessage: (message) =>
       set((s) => {
         addLiveMessage(s, message)
-        attachDispatchToMessageForRun(s.dispatchesByRunId, message.runId, message.id)
+        attachDispatchToMessageForRun(s, message)
       }),
 
     setActiveConversation: (id) =>
@@ -540,7 +554,7 @@ export const useAppStore = create<AppState>()(
         const runIds = new Set(Object.keys(s.runsByConv[conversationId] ?? {}))
         for (const runId of runIds) delete s.dispatchesByRunId[runId]
         for (const runId in s.dispatchesByRunId) {
-          if (messageIds.has(s.dispatchesByRunId[runId].messageId)) {
+          if (s.dispatchesByRunId[runId].conversationId === conversationId || messageIds.has(s.dispatchesByRunId[runId].messageId)) {
             delete s.dispatchesByRunId[runId]
           }
         }
@@ -629,24 +643,18 @@ export const useAppStore = create<AppState>()(
         else s.pendingQuestionsByConv[conversationId] = list
       }),
 
-    setPendingDispatchPlansForConversation: (conversationId, list) =>
+    setPendingDispatchPlansForConversation: (conversationId, list, beforeFetch) =>
       set((s) => {
+        const current = get().dispatchesByRunId
+        const changed = (id: string) => beforeFetch && beforeFetch[id] !== current[id]
+        const pendingRuns = new Set(list.filter(p => p.conversationId === conversationId).map(p => p.runId))
+        for (const dispatch of Object.values(s.dispatchesByRunId)) {
+          if (dispatch.conversationId === conversationId && dispatch.pendingPlanId &&
+            !pendingRuns.has(dispatch.runId) && !changed(dispatch.runId)) delete s.dispatchesByRunId[dispatch.runId]
+        }
         for (const pending of list) {
-          if (pending.conversationId !== conversationId) continue
-          const status: DispatchState['taskStatus'] = {}
-          for (const task of pending.plan) status[task.id] = 'pending'
-          const existing = s.dispatchesByRunId[pending.runId]
-          s.dispatchesByRunId[pending.runId] = {
-            runId: pending.runId,
-            messageId:
-              existing?.messageId ||
-              findLatestAgentMessageIdForRun(s.messages, pending.runId),
-            plan: pending.plan,
-            taskStatus: status,
-            childRunIds: existing?.childRunIds ?? {},
-            reviewStatus: 'pending',
-            pendingPlanId: pending.id,
-          }
+          if (pending.conversationId !== conversationId || changed(pending.runId)) continue
+          registerDispatchPlan(s, pending)
         }
       }),
 
@@ -753,6 +761,11 @@ export const useAppStore = create<AppState>()(
           }
 
           case 'run.end': {
+            const dispatch = s.dispatchesByRunId[event.runId]
+            if (dispatch) {
+              delete dispatch.pendingPlanId
+              markUnconfirmedTasks(dispatch, event.error || '主任务已结束，未收到这一步的结果。')
+            }
             const installs = s.pendingSkillInstallsByConv[event.conversationId]
             if (installs) {
               const remaining = installs.filter((p) => p.runId !== event.runId)
@@ -805,7 +818,7 @@ export const useAppStore = create<AppState>()(
               usage: null,
               createdAt: event.timestamp,
             })
-            attachDispatchToMessageForRun(s.dispatchesByRunId, event.runId, event.messageId)
+            attachDispatchToMessageForRun(s, s.messages[event.messageId])
             // 未读 +1 不在 message.start 触发：claude-code-adapter 整个 run 只发一次 message.start
             // 且发生时用户通常仍在该会话（被 activeConversationId === conv 抑制），导致后续切走再也不计未读。
             // 改在 message.end 触发，两个 adapter 都能可靠 +1，且每个 msg 仅 +1 一次。
@@ -926,31 +939,16 @@ export const useAppStore = create<AppState>()(
           }
 
           case 'dispatch.plan.pending': {
-            const pending = event.pendingPlan
-            const status: DispatchState['taskStatus'] = {}
-            for (const t of pending.plan) status[t.id] = 'pending'
-            const existing = s.dispatchesByRunId[pending.runId]
-            s.dispatchesByRunId[pending.runId] = {
-              runId: pending.runId,
-              // 跟随该 run「最新」的规划消息：revise 重排会产出新的一条 Orchestrator 消息（同 runId），
-              // 计划卡片随之落到新气泡，而不是钉在第一版那条上。
-              messageId:
-                findLatestAgentMessageIdForRun(s.messages, pending.runId) ||
-                existing?.messageId ||
-                '',
-              plan: pending.plan,
-              taskStatus: status,
-              childRunIds: existing?.childRunIds ?? {},
-              reviewStatus: 'pending',
-              pendingPlanId: pending.id,
-            }
+            registerDispatchPlan(s, event.pendingPlan)
             return
           }
 
           case 'dispatch.plan.resolved': {
             const dispatch = s.dispatchesByRunId[event.runId]
-            if (!dispatch) return
-            if (dispatch.pendingPlanId === event.pendingId) delete dispatch.pendingPlanId
+            if (!dispatch || dispatch.pendingPlanId !== event.pendingId) return
+            delete dispatch.pendingPlanId
+            delete dispatch.recovered
+            dispatch.planTimestamp = event.timestamp
             // revising：只清掉当前 pending（计划卡先回落到只读），等 Orchestrator 重排发来新的
             // dispatch.plan.pending 再变回审批态；不要置成 rejected。
             if (!event.revising) dispatch.reviewStatus = event.approved ? 'approved' : 'rejected'
@@ -958,44 +956,33 @@ export const useAppStore = create<AppState>()(
           }
 
           case 'dispatch.plan': {
-            const existing = s.dispatchesByRunId[event.runId]
-            const status: DispatchState['taskStatus'] = {}
-            for (const t of event.plan) status[t.id] = 'pending'
-            s.dispatchesByRunId[event.runId] = {
-              runId: event.runId,
-              messageId:
-                existing?.messageId ||
-                findLatestAgentMessageIdForRun(s.messages, event.runId),
-              plan: event.plan,
-              taskStatus: status,
-              childRunIds: existing?.childRunIds ?? {},
-              reviewStatus: 'approved',
-            }
+            registerDispatchPlan(s, event)
             return
           }
 
           case 'dispatch.start': {
             const d = s.dispatchesByRunId[event.parentRunId]
-            if (!d) return
+            if (!d || !isCurrentTask(d, event) || !beginTaskAttempt(d, event.taskId, event.childRunId)) return
             d.taskStatus[event.taskId] = 'running'
-            d.childRunIds[event.taskId] = event.childRunId
+            if (d.taskReasons) delete d.taskReasons[event.taskId]
             return
           }
 
           case 'dispatch.end': {
-            const direct = s.dispatchesByRunId[event.parentRunId]
-            if (direct) {
-              direct.taskStatus[event.taskId] = event.status
-              if (event.childRunId) direct.childRunIds[event.taskId] = event.childRunId
-              return
-            }
-
             // 兼容旧事件形态：如果没有找到 parentRunId，再通过 childRunId 反查
-            for (const d of Object.values(s.dispatchesByRunId)) {
-              if (event.childRunId && d.childRunIds[event.taskId] === event.childRunId) {
-                d.taskStatus[event.taskId] = event.status
-                return
-              }
+            const d = s.dispatchesByRunId[event.parentRunId] ?? Object.values(s.dispatchesByRunId).find(
+              dispatch => event.childRunId && dispatch.childRunIds[event.taskId] === event.childRunId,
+            )
+            if (!d || !isCurrentTask(d, event)) return
+            const current = d.childRunIds[event.taskId]
+            if (current && current !== event.childRunId) return
+            if (!current && event.childRunId && !beginTaskAttempt(d, event.taskId, event.childRunId)) return
+            d.taskStatus[event.taskId] = event.status
+            if (event.status !== 'complete' && event.error?.trim()) {
+              d.taskReasons ??= taskMap<string>()
+              d.taskReasons[event.taskId] = taskReason(event.error)
+            } else if (d.taskReasons) {
+              delete d.taskReasons[event.taskId]
             }
             return
           }
@@ -1268,14 +1255,74 @@ function findLatestAgentMessageIdForRun(
   return attachMsgId
 }
 
-function attachDispatchToMessageForRun(
-  dispatches: Record<string, DispatchState>,
-  runId: string | null,
-  messageId: string,
-): void {
-  if (!runId) return
-  const dispatch = dispatches[runId]
-  if (dispatch && !dispatch.messageId) dispatch.messageId = messageId
+type DispatchStore = Pick<AppState, 'dispatchesByRunId' | 'messages'>
+
+// Task identifiers are supplied by agents and may collide with inherited keys.
+function taskMap<T>(): Record<string, T> {
+  return Object.create(null)
+}
+
+function registerDispatchPlan(
+  state: DispatchStore,
+  incoming: PendingDispatchPlan | Extract<StreamEvent, { type: 'dispatch.plan' }>,
+) {
+  const { runId, conversationId, plan } = incoming
+  const existing = state.dispatchesByRunId[runId]
+  const pending = 'createdAt' in incoming ? incoming : undefined
+  const planTimestamp = 'createdAt' in incoming ? incoming.createdAt : incoming.timestamp
+  if (existing?.planTimestamp !== undefined && existing.planTimestamp > planTimestamp) return
+  const taskStatus = taskMap<DispatchTaskStatus>()
+  for (const task of plan) taskStatus[task.id] = 'pending'
+  state.dispatchesByRunId[runId] = {
+    runId, conversationId, plan, taskStatus, planTimestamp,
+    messageId: findLatestAgentMessageIdForRun(state.messages, runId) || existing?.messageId || '',
+    childRunIds: taskMap<string>(),
+    seenChildRunIds: existing?.seenChildRunIds ?? Object.values(existing?.childRunIds ?? {}),
+    reviewStatus: pending ? 'pending' : 'approved',
+    pendingPlanId: pending?.id,
+    recovered: pending?.recovered,
+  }
+}
+
+function isCurrentTask(dispatch: DispatchState, event: Extract<StreamEvent, { type: 'dispatch.start' | 'dispatch.end' }>) {
+  return (!dispatch.conversationId || dispatch.conversationId === event.conversationId) &&
+    (dispatch.planTimestamp ?? 0) <= event.timestamp && Object.hasOwn(dispatch.taskStatus, event.taskId) &&
+    dispatch.reviewStatus !== 'pending' && dispatch.reviewStatus !== 'rejected'
+}
+
+function beginTaskAttempt(dispatch: DispatchState, taskId: string, childRunId: string) {
+  dispatch.seenChildRunIds ??= Object.values(dispatch.childRunIds)
+  if (dispatch.seenChildRunIds.includes(childRunId)) return false
+  dispatch.seenChildRunIds.push(childRunId)
+  dispatch.taskAttempts ??= taskMap<number>()
+  dispatch.taskAttempts[taskId] = (dispatch.taskAttempts[taskId] ?? 0) + 1
+  dispatch.childRunIds[taskId] = childRunId
+  return true
+}
+
+function taskReason(message: string) {
+  const text = message.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim()
+  return text.length <= 240 ? text : text.slice(0, 239).replace(/[\uD800-\uDBFF]$/u, '') + '…'
+}
+
+function markUnconfirmedTasks(dispatch: DispatchState, reason: string) {
+  if (dispatch.reviewStatus === 'rejected') return
+  const summary = taskReason(reason)
+  for (const [id, status] of Object.entries(dispatch.taskStatus)) {
+    if (status !== 'pending' && status !== 'running') continue
+    dispatch.taskReasons ??= taskMap<string>()
+    dispatch.taskReasons[id] = summary
+  }
+}
+
+function attachDispatchToMessageForRun(state: DispatchStore, message?: MessageRow) {
+  if (!message?.runId || message.role !== 'agent') return
+  const dispatch = state.dispatchesByRunId[message.runId]
+  if (!dispatch) return
+  const current = state.messages[dispatch.messageId]
+  if (!dispatch.messageId || (dispatch.pendingPlanId && (!current || message.createdAt > current.createdAt))) {
+    dispatch.messageId = message.id
+  }
 }
 
 function closeUnresolvedToolCallsForRun(
@@ -1482,12 +1529,10 @@ export const useTopLevelRunningRuns = (conversationId: string) =>
 export const usePendingPlanReviewForConversation = (conversationId: string) =>
   useAppStore(
     useShallow((s): { planId: string; runId: string } | null => {
-      const runs = s.runsByConv[conversationId]
-      if (!runs) return null
-      for (const runId in runs) {
-        const d = s.dispatchesByRunId[runId]
-        if (d?.reviewStatus === 'pending' && d.pendingPlanId) {
-          return { planId: d.pendingPlanId, runId }
+      for (const d of Object.values(s.dispatchesByRunId)) {
+        if (d.reviewStatus === 'pending' && d.pendingPlanId &&
+          (d.conversationId === conversationId || (!d.conversationId && s.runsByConv[conversationId]?.[d.runId]))) {
+          return { planId: d.pendingPlanId, runId: d.runId }
         }
       }
       return null
@@ -1503,6 +1548,17 @@ export function selectDispatchForMessage(
     if (dispatch.messageId === messageId) return dispatch
   }
   return null
+}
+
+/** 重启后审批可能先于消息到达，或原消息已经不在当前分页窗口。 */
+export function selectDetachedRecoveredPlan(
+  state: Pick<AppState, 'dispatchesByRunId' | 'messageIdsByConv'>,
+  conversationId: string,
+) {
+  return Object.values(state.dispatchesByRunId).find(d =>
+    d.recovered && d.conversationId === conversationId && d.reviewStatus === 'pending' &&
+    d.pendingPlanId && !state.messageIdsByConv[conversationId]?.includes(d.messageId),
+  )
 }
 
 export const useDispatchForMessage = (messageId: string) =>

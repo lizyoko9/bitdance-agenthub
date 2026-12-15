@@ -8,6 +8,7 @@ import { AgentInfoPopover } from '@/components/agent-info-popover'
 import { AskUserQuestionDialog } from '@/components/ask-user-question-dialog'
 import { ArtifactLibrary } from '@/components/artifact-library'
 import { ConversationOutline } from '@/components/conversation-outline'
+import { DispatchPlanCard } from '@/components/dispatch-plan-card'
 import { FileLibraryDialog } from '@/components/file-library-dialog'
 import { FileTab } from '@/components/file-tab'
 import { IsolatedWorkspaceReview } from '@/components/isolated-workspace-review'
@@ -33,6 +34,7 @@ import type { AgentRow } from '@/db/schema'
 import { fetchPendingDispatchPlans } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import {
+  selectDetachedRecoveredPlan,
   useActiveConversation,
   useActiveTab,
   useAppStore,
@@ -59,6 +61,7 @@ export function ChatPanel() {
 
   const openFiles = useOpenFiles(conv?.id ?? '')
   const activeTab = useActiveTab(conv?.id ?? '')
+  const detachedPlan = useAppStore((s) => conv && selectDetachedRecoveredPlan(s, conv.id))
   const pendingWrites = usePendingWrites(conv?.id ?? null)
   const pendingById = useMemo(
     () => new Map(pendingWrites.map((p) => [p.id, p])),
@@ -78,9 +81,10 @@ export function ChatPanel() {
   useEffect(() => {
     if (!conv) return
     let cancelled = false
+    const beforeFetch = useAppStore.getState().dispatchesByRunId
     fetchPendingDispatchPlans(conv.id)
       .then((list) => {
-        if (!cancelled) setPendingDispatchPlansForConversation(conv.id, list)
+        if (!cancelled) setPendingDispatchPlansForConversation(conv.id, list, beforeFetch)
       })
       .catch((err) => {
         console.warn('[ChatPanel] fetch pending dispatch plans failed', err)
@@ -233,6 +237,11 @@ export function ChatPanel() {
         <>
           <PinnedMessagesBar conversationId={conv.id} />
           <MessageList conversationId={conv.id} />
+          {detachedPlan && (
+            <div className="max-h-[40vh] overflow-y-auto p-2">
+              <DispatchPlanCard conversationId={conv.id} dispatch={detachedPlan} />
+            </div>
+          )}
           <PendingBashCommandsPanel conversationId={conv.id} />
           <PendingWritesPanel conversationId={conv.id} />
           <PendingSkillInstallsPanel conversationId={conv.id} />

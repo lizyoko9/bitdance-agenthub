@@ -1,10 +1,15 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it } from 'vitest'
 
+import { DispatchPlanCard } from '@/components/dispatch-plan-card'
 import type { MessageRow } from '@/db/schema'
 import { encodeMessageHistoryCursor, type MessageHistoryPage } from '@/shared/message-history'
 import type { DispatchPlanItem } from '@/shared/types'
 
-import { selectDispatchForMessage, useAppStore } from './app-store'
+import {
+  selectDetachedRecoveredPlan, selectDispatchForMessage, useAppStore, usePendingPlanReviewForConversation,
+} from './app-store'
 
 const PLAN: DispatchPlanItem[] = [
   {
@@ -192,6 +197,104 @@ describe('bounded message history', () => {
 describe('app-store dispatch plan binding', () => {
   beforeEach(() => {
     resetStore()
+  })
+
+  const base = { conversationId: 'conv_1', runId: 'run_orch', plan: PLAN }
+  const child = { conversationId: base.conversationId, parentRunId: base.runId, taskId: PLAN[0].id, agentId: PLAN[0].agentId }
+  const pending = { ...base, agentId: 'ag_orchestrator', id: 'pdp_1', createdAt: 1 }
+  const current = () => useAppStore.getState().dispatchesByRunId[base.runId]
+  const start = (childRunId: string, timestamp: number) =>
+    useAppStore.getState().applyEvent({ ...child, type: 'dispatch.start', childRunId, timestamp })
+
+  function renderCard() {
+    const initial = useAppStore.getInitialState()
+    const saved = { ...initial }
+    Object.assign(initial, useAppStore.getState())
+    function Probe() {
+      const review = usePendingPlanReviewForConversation(base.conversationId)
+      return createElement('article', { 'data-review': review?.planId },
+        createElement(DispatchPlanCard, { conversationId: base.conversationId, dispatch: current() }))
+    }
+    try {
+      return renderToStaticMarkup(createElement(Probe))
+    } finally {
+      Object.assign(initial, saved)
+    }
+  }
+
+  it('shows a recovered plan after reload and handles revision without an in-memory run', () => {
+    const store = useAppStore.getState()
+    store.setPendingDispatchPlansForConversation(base.conversationId, [{ ...pending, recovered: true }])
+    expect(selectDetachedRecoveredPlan(useAppStore.getState(), base.conversationId)).toBe(current())
+    expect(selectDetachedRecoveredPlan(useAppStore.getState(), 'other')).toBeUndefined()
+    store.setMessageHistoryPage(base.conversationId, historyPage([
+      agentMessage('older', base.runId, 1), agentMessage('latest', base.runId, 2),
+    ]))
+    expect(current().messageId).toBe('latest')
+    expect(selectDetachedRecoveredPlan(useAppStore.getState(), base.conversationId)).toBeUndefined()
+    expect(renderCard()).toContain('服务重启后已恢复')
+    expect(renderCard()).toContain('data-review="pdp_1"')
+    const beforeFetch = useAppStore.getState().dispatchesByRunId
+    store.applyEvent({ ...base, type: 'dispatch.plan.resolved', pendingId: pending.id, approved: false, revising: true, timestamp: 3 })
+    store.applyEvent({ type: 'dispatch.plan.pending', conversationId: base.conversationId, timestamp: 4,
+      pendingPlan: { ...pending, id: 'pdp_2', createdAt: 4 } })
+    store.applyEvent({ ...base, type: 'dispatch.plan.resolved', pendingId: pending.id, approved: false, timestamp: 5 })
+    store.setPendingDispatchPlansForConversation(base.conversationId, [], beforeFetch)
+    expect(renderCard()).toContain('data-review="pdp_2"')
+    expect(renderCard()).not.toContain('服务重启后已恢复')
+    store.setPendingDispatchPlansForConversation('other', [])
+    expect(current().pendingPlanId).toBe('pdp_2')
+    store.setPendingDispatchPlansForConversation(base.conversationId, [])
+    expect(current()).toBeUndefined()
+  })
+
+  it('counts attempts once, keeps bounded reasons and ignores old child results even after replanning', () => {
+    const store = useAppStore.getState()
+    store.applyEvent({ ...base, type: 'dispatch.plan', timestamp: 1 })
+    start('a', 2)
+    start('a', 2)
+    const end = { ...child, type: 'dispatch.end' as const, childRunId: 'a', status: 'failed' as const, timestamp: 3,
+      error: 'verify\nfailed <code>' + 'x'.repeat(500) }
+    store.applyEvent(end)
+    expect(current().taskReasons?.[child.taskId]).toHaveLength(240)
+    expect(renderCard()).toContain('verify failed &lt;code&gt;')
+    start('a', 3)
+    expect(current().taskStatus[child.taskId]).toBe('failed')
+    start('b', 4)
+    start('a', 5)
+    store.applyEvent({ ...end, timestamp: 6 })
+    expect(current().taskStatus[child.taskId]).toBe('running')
+    expect(current().taskReasons?.[child.taskId]).toBeUndefined()
+    expect(renderCard()).toContain('第 2 次尝试')
+    store.applyEvent({ ...end, parentRunId: 'legacy', childRunId: 'b', timestamp: 7 })
+    expect(current().taskStatus[child.taskId]).toBe('failed')
+    store.applyEvent({ ...base, type: 'dispatch.plan', timestamp: 8 })
+    store.applyEvent({ ...end, timestamp: 9 })
+    expect(current().taskStatus[child.taskId]).toBe('pending')
+    expect(current().taskReasons?.[child.taskId]).toBeUndefined()
+    start('c', 10)
+    expect(renderCard()).toContain('第 1 次尝试')
+  })
+
+  it('reports questions for the current attempt, lost state and skipped dependencies without a child run', () => {
+    const store = useAppStore.getState()
+    const plan = [...PLAN, { ...PLAN[0], id: 'next', dependsOn: [child.taskId] }]
+    store.applyEvent({ ...base, plan, type: 'dispatch.plan', timestamp: 1 })
+    start('a', 2)
+    store.setPendingQuestionsForConversation(base.conversationId, [{
+      conversationId: base.conversationId, agentId: child.agentId, runId: 'a', id: 'question', questions: [], createdAt: 3,
+    }])
+    expect(renderCard()).toContain('等待你回答问题')
+    expect(renderCard()).toContain('等待 task_frontend 完成')
+    start('b', 4)
+    expect(renderCard()).not.toContain('等待你回答问题')
+    store.resetForStreamResync()
+    expect(renderCard()).toContain('尚未收到这一步的最新状态')
+    store.applyEvent({ ...child, type: 'dispatch.end', childRunId: 'b', status: 'failed', timestamp: 5, error: '构建失败' })
+    store.applyEvent({ ...child, type: 'dispatch.end', taskId: 'next', status: 'skipped', timestamp: 6, error: '缺少上游文件' })
+    expect(renderCard()).toContain('构建失败')
+    expect(renderCard()).toContain('缺少上游文件')
+    expect(renderCard()).not.toContain('尚未收到这一步的最新状态')
   })
 
   it('does not return the same dispatch for every message in the run', () => {
