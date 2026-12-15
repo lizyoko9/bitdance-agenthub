@@ -8,6 +8,19 @@ import { fileDeliveryAdvisoryMarkdown, type FileDeliveryAdvisory } from '@/share
 
 import { PartList } from './message-parts'
 
+it('explains the actual turn limit for terminal agent errors and keeps user examples verbatim', () => {
+  const raw = '[失败] iteration_limit: Custom agent reached its 12-turn limit while still requesting tools (turn 12/12)'
+  const render = (agentMessage: boolean, content: string) => renderToStaticMarkup(createElement(PartList, {
+    agentMessage, conversationId: 'conv', parts: [{ type: 'text', content }],
+  }))
+  const html = render(true, raw)
+  expect(html).toContain('本次执行已达到 12 轮上限')
+  expect(html).toContain('<summary class="cursor-pointer">技术详情</summary>')
+  expect(html).toContain(raw)
+  expect(render(false, raw)).not.toContain('技术详情')
+  expect(render(true, '示例 ' + raw)).not.toContain('技术详情')
+})
+
 const advisory: FileDeliveryAdvisory = {
   origin: 'agent', sourcePath: 'source.md', sourceSha256: 'a'.repeat(64), generatorRunId: 'child-run',
   status: 'fail', checks: [

@@ -21,9 +21,11 @@ import { useAppStore } from '@/stores/app-store'
 export function PartList({
   parts,
   conversationId,
+  agentMessage = false,
 }: {
   parts: MessagePart[]
   conversationId: string
+  agentMessage?: boolean
 }) {
   // 把 tool_result 按 callId 提前到对应 tool_use 的状态里
   const resultByCallId = new Map<string, { result: unknown; isError: boolean }>()
@@ -57,6 +59,22 @@ export function PartList({
     <div className="space-y-2">
       {clusters.map((c, i) => {
         if (c.kind === 'part') {
+          // AgentRunner 会在末尾附加单独的错误段。只解释这一种完整回执，保留原始文本。
+          if (agentMessage && c.index === parts.length - 1 && c.part.type === 'text') {
+            const match = /^\[失败\] iteration_limit: Custom agent reached its (\d+)-turn limit while still requesting tools \(turn \1\/\1\)$/.exec(c.part.content)
+            if (match) {
+              return (
+                <div key={c.index} className="space-y-1 text-sm">
+                  <p className="font-medium text-destructive">本次执行已达到 {match[1]} 轮上限</p>
+                  <p>最后一轮仍在调用工具，模型还没有确认完成。已执行的操作可能已生效。</p>
+                  <details className="text-xs text-muted-foreground">
+                    <summary className="cursor-pointer">技术详情</summary>
+                    <code className="block pt-1 wrap-anywhere">{c.part.content}</code>
+                  </details>
+                </div>
+              )
+            }
+          }
           return <PartRenderer key={`p-${c.index}`} part={c.part} conversationId={conversationId} />
         }
         // tool cluster

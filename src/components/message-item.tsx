@@ -273,7 +273,7 @@ function MessageItemImpl({
                 </div>
               )}
 
-              <PartList parts={message.parts} conversationId={message.conversationId} />
+              <PartList parts={message.parts} conversationId={message.conversationId} agentMessage={message.role === 'agent'} />
               {dispatch && (
                 <div className="mt-3">
                   <DispatchPlanCard conversationId={message.conversationId} dispatch={dispatch} />
