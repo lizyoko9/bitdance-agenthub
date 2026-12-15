@@ -892,7 +892,8 @@ async function executeSimpleRun(
   if (copy) {
     input.isolatedDispatch = true
     input.executeIsolatedTool = (name, data, toolSignal) => copy.execute(runId, name, data, toolSignal)
-  } else if (args.dispatchWorkspace && adapter instanceof CustomAgentAdapter) {
+  }
+  if (args.dispatchWorkspace && adapter instanceof CustomAgentAdapter) {
     input.authorizeDispatch = args.dispatchWorkspace.authorize
   }
   if (filePlan) input.fileTaskPlan = filePlan
@@ -1467,7 +1468,7 @@ async function runChildTask(
   const slot = new DispatchSlot(signal => subAgentRunSemaphore.acquire(signal), ctx.signal)
   let access: DispatchWorkspace | undefined
   try {
-    access = await reserveDispatchWorkspace(task, plan, ctx.workspace, ctx.signal)
+    access = await reserveDispatchWorkspace(task, plan, ctx.workspace, ctx.signal, ctx)
     await slot.resume()
   } catch (error) {
     access?.release?.()
@@ -1683,6 +1684,7 @@ async function runChildTaskAttempt(
 ): Promise<Omit<ChildAttemptEvaluation, 'result'>> {
   const { runId: childRunId, promise } = AgentRunner.run({
     dispatchWorkspace,
+    overrideToolNames: dispatchWorkspace.copyToolNames,
     agentId: task.agentId,
     conversationId: ctx.conversationId,
     triggerMessageId: ctx.triggerMessageId,
@@ -3251,9 +3253,8 @@ function buildOrchestratorPlanPrompt(
           '',
           '## 本地 workspace 规划规则',
           '- 用户要求在当前文件夹创建 / 修改 / 初始化 / 调试前后端项目或源码文件时，优先派给具备 fs_read / fs_write / bash 或 SDK 本地工具的 agent。',
-          '- 这类本地代码任务不要声明 expectedOutputs；用 acceptanceCriteria 描述应落盘的目录、文件、命令和验证结果。',
-          '- 子任务文本必须明确写出“直接修改当前本地 workspace 文件，不要用 write_artifact 代替源码落盘”。',
-          '- 只有需要聊天内交付的独立文档、设计稿、可预览原型或 artifact handoff，才声明 expectedOutputs。',
+          '- 本地代码实现声明必需的 project 输出，用 targetPaths 指定项目相对路径。子任务应修改分配到的工作区文件，不能以 write_artifact 代替源码落盘。',
+          '- 独立编码任务可能在禁网副本中运行。检查命令应使用项目相对路径，不要假设宿主工具和依赖在副本中可用。',
         ]
       : []
 
@@ -3276,17 +3277,17 @@ function buildOrchestratorPlanPrompt(
     '- 若用户需求已足够明确，不要为了形式感提问，直接 plan_tasks。',
     '',
     '## 依赖关系（执行顺序的唯一来源，务必读完）',
-    '- 系统【只】按每个任务的 dependsOn 决定顺序：dependsOn 为空的任务会【同时并发】启动。',
+    '- dependsOn 为空的任务可立即调度。执行槽位和同一项目的写入保护可能让任务排队。',
     '- 若任务 B 需要任务 A 的产物 / 结论 / 输出，你【必须】在 B 的 dependsOn 里写上 A 的 id。',
     '- 在 task 文本里写「先做 A」「基于上一步」之类【没有任何效果】——执行顺序只认 dependsOn 字段。',
     '- 只有彼此真正无关、可同时进行的任务才留空 dependsOn；拿不准时倾向加依赖（串行更安全）。',
     '- Code implementation tasks MUST set taskKind="code", declare expectedOutputs:[{ id:"project", type:"project", required:true }], and include an acceptanceCriteria item requiring build/compile/test/typecheck to pass.',
+    '- 普通编码任务列出具体的项目相对路径 targetPaths。若用户要求部署或生成预览链接，明确写进负责该交付的任务及验收条件。',
     '- project expectedOutputs are system-created from workspace file writes; do not ask the child agent to call write_artifact for project.',
     '- Only declare non-project expectedOutputs when the assigned agent must create a real artifact via write_artifact for downstream handoff or user inspection.',
     '- Do NOT declare expectedOutputs for text-only tasks such as review, validation, diagnosis, status check, explanation, or summary; put their completion checks in acceptanceCriteria.',
     '- If a task needs an upstream artifact, declare inputs with fromTaskId and outputId; the system will compile these into dependencies.',
     '- For tasks with quality requirements, add concise acceptanceCriteria that the assigned agent can verify.',
-    ...localWorkspaceRules,
     '- For code or test tasks, set taskKind and declare targetPaths, expectedWorkspaceChanges, requiredCommands, and requiredEvidence whenever possible.',
     '- Frontend and backend implementation tasks usually both depend on PRD/API contracts, not on each other; plan them as parallel siblings unless one truly consumes the other output.',
     '- Prefer requiredCommands with cwd, for example { command: "pnpm build", cwd: "frontend", timeoutMs: 300000 }; avoid encoding directory changes as "cd frontend && ...".',

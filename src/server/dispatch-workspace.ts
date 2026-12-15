@@ -10,6 +10,7 @@ import type { DispatchPlanItem } from '@/shared/types'
 import { agentRegistry } from './adapters/registry'
 import { collectDependencyClosure } from './dispatch-plan'
 import { DispatchCopy } from './dispatch-workspace-copy'
+import { isExcludedIsolatedPath } from './isolated-source'
 import { isDispatchConversationTool, isIsolatedWorkspaceTool } from './isolated-workspace-types'
 import { getEffectiveCwd, isPathWithin } from './workspace-utils'
 
@@ -70,8 +71,40 @@ function agentScope(agent: AgentRow) {
   return JSON.stringify([agent.id, agent.adapterName, agent.isOrchestrator, agent.isolatedProjectEdit, agent.toolNames])
 }
 
+type RequestScope = { requestText: string; approvedRevisions: string }
+
+function concreteTarget(target: string) {
+  const relative = target.trim().replace(/^(?:\.\/)+/, '').replace(/\/+$/, '')
+  if (/^[a-z]:|[*?\[\]]/i.test(relative)) return false
+  try {
+    return !isExcludedIsolatedPath(relative)
+  } catch {
+    return false
+  }
+}
+
+// A preset can offer deployment even when the approved job only produces project files.
+function copyTools(tools: string[], task: DispatchPlanItem, plan: DispatchPlanItem[], scope?: RequestScope) {
+  const allowed = tools.filter(name => name !== 'deploy_workspace' && name !== 'deploy_artifact')
+  if (!allowed.every(name => isIsolatedWorkspaceTool(name) || isDispatchConversationTool(name))) return
+  if (allowed.length === tools.length) return allowed
+  if (!scope || task.taskKind !== 'code' || !task.targetPaths?.length || !task.targetPaths.every(concreteTarget)) return
+  if (!task.expectedOutputs?.some(output => output.required !== false)
+    || task.expectedOutputs.some(output => output.type !== 'project')) return
+  for (const input of task.inputs ?? []) {
+    const output = plan.find(peer => peer.id === input.fromTaskId)?.expectedOutputs?.find(o => o.id === input.outputId)
+    if (!output || output.type === 'web_app') return
+  }
+  // Text can veto narrowing, but can never authorize tools or select a copy by itself.
+  const deployment = /部署|发布|上线|预览|托管|公网|分享链接|下载包|deploy|publish|preview|\bhost(?:ing)?\b|go live|shareable (?:link|url)/iu
+  if (scope.approvedRevisions.includes('<omitted ')) return
+  if ([scope.requestText, scope.approvedRevisions, JSON.stringify(task)].some(text => deployment.test(text))) return
+  return allowed
+}
+
 export async function reserveDispatchWorkspace(
   task: DispatchPlanItem, plan: DispatchPlanItem[], workspace: WorkspaceRow, signal: AbortSignal,
+  scope?: RequestScope,
 ) {
   const { agents, conversations, workspaces } = schema
   const currentAgent = () => db.select().from(agents).where(eq(agents.id, task.agentId)).get()
@@ -83,9 +116,10 @@ export async function reserveDispatchWorkspace(
     (adapter.name !== 'mock' && (!custom || agent.toolNames.some(name => name === 'bash' || name === 'fs_write')))
   const auto = () => db.select({ mode: conversations.fsWriteApprovalMode }).from(conversations)
     .where(eq(conversations.id, workspace.conversationId)).get()?.mode === 'auto'
-  const isolated = writes && custom && workspace.mode === 'local' && !!process.env.AGENTHUB_ISOLATED_WORKER_IMAGE?.trim()
-    && canEditIsolatedProject(agent) && agent.toolNames.every(name => isIsolatedWorkspaceTool(name) || isDispatchConversationTool(name))
-    && auto() && canOverlap(task, plan)
+  const eligible = writes && custom && workspace.mode === 'local' && !!process.env.AGENTHUB_ISOLATED_WORKER_IMAGE?.trim()
+    && canEditIsolatedProject(agent) && auto() && canOverlap(task, plan)
+  const copyToolNames = eligible ? copyTools(agent.toolNames, task, plan, scope) : undefined
+  const isolated = copyToolNames !== undefined
   const root = realpathSync.native(getEffectiveCwd(workspace))
   const valid = (current: AgentRow | undefined, project: WorkspaceRow | undefined) =>
     !!current && !!project && project.id === workspace.id && project.conversationId === workspace.conversationId
@@ -105,6 +139,7 @@ export async function reserveDispatchWorkspace(
   return {
     release,
     authorize,
+    copyToolNames,
     copy: isolated ? new DispatchCopy(workspace, task.agentId, root, authorize) : undefined,
     check(current: AgentRow, project: WorkspaceRow) {
       if (!valid(current, project)) throw new Error('Dispatch workspace or agent permissions changed')

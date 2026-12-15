@@ -4,8 +4,10 @@ import path from 'node:path'
 import { eq } from 'drizzle-orm'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 
+import { AGENT_TOOL_PRESETS, DEFAULT_CUSTOM_SYSTEM_PROMPT } from '@/shared/agent-builder-config'
 import type { DispatchPlanItem, StreamEvent } from '@/shared/types'
 
+import { CODE_TASK_RUNNABLE_ACCEPTANCE_CRITERION } from './dispatch-plan'
 import type { IsolatedWorker } from './isolated-worker'
 
 let dir: string
@@ -64,17 +66,21 @@ it('reserves overlapping projects fairly and removes an aborted waiter without b
   second()
 })
 
-async function group() {
+const writerTools = (name: string) => [...AGENT_TOOL_PRESETS.find(preset =>
+  preset.id === (name === 'left' ? 'local-code' : 'all-purpose'))!.tools]
+
+async function group(presets = false) {
   const source = mkdtempSync(path.join(dir, 'project-'))
   const target = path.join(source, 'sample.txt')
   writeFileSync(target, 'original')
   const create = (name: string, toolNames: string[]) => agents.createCustomAgent({
-    name, toolNames, avatar: '🔬', description: 'Offline fixture', capabilities: [], systemPrompt: 'Test in the workspace.',
+    name, toolNames, avatar: '🔬', description: 'Offline fixture', capabilities: [],
+    systemPrompt: presets ? DEFAULT_CUSTOM_SYSTEM_PROMPT : 'Test in the workspace.',
     modelProvider: 'openai', modelId: name, skillIds: [], apiKey: 'offline-fixture',
   })
   const planner = await create('planner', ['plan_tasks'])
-  const left = await create('left', ['bash', 'fs_write'])
-  const right = await create('right', ['bash', 'fs_write'])
+  const left = await create('left', presets ? writerTools('left') : ['bash', 'fs_write'])
+  const right = await create('right', presets ? writerTools('right') : ['bash', 'fs_write'])
   const observer = await create('observer', ['fs_read'])
   await client.db.update(client.schema.agents).set({ isOrchestrator: true }).where(eq(client.schema.agents.id, planner.id))
   const { id } = await conversations.createConversation({
@@ -163,14 +169,32 @@ function response(name?: string, args?: object) {
   })
 }
 
-type Scenario = 'conflict' | 'retry' | 'misreported' | 'restored' | 'empty' | 'verification-log'
+type Scenario = 'conflict' | 'retry' | 'misreported' | 'restored' | 'empty' | 'verification-log' | 'presets' | 'preview'
+
+// The local v2 worker's bundled Node runtime is outside the default shell PATH.
+const moduleTest = (name: string) => `PATH=/installed-agent/node/bin:$PATH npm_config_offline=true npm test -- ${name}`
+const moduleSource = (name: string) => `module.exports = '${name}'\n`
 
 async function dispatch(imageId: string, scenario: Scenario = 'conflict') {
   vi.stubEnv('AGENTHUB_ISOLATED_WORKER_IMAGE', imageId)
-  const { id, target, tasks } = await group()
+  const presets = scenario === 'presets' || scenario === 'preview'
+  const { id, source, target, tasks } = await group(presets)
   await conversations.setConversationApprovalMode(id, 'auto')
   tasks[0].requiredCommands = [{ command: 'test "$(cat sample.txt)" = left' }]
-  if (scenario !== 'conflict' && scenario !== 'retry') {
+  if (presets) {
+    writeFileSync(path.join(source, 'package.json'), JSON.stringify({ scripts: { test: 'node check.cjs' } }))
+    writeFileSync(path.join(source, 'check.cjs'),
+      "const name = process.argv[2]\nrequire('node:assert/strict').equal(require('./' + name + '.cjs'), name)\n")
+    for (const task of tasks.slice(0, 2)) {
+      const file = task.id + '.cjs'
+      task.taskKind = 'code'
+      task.task = `Create only ${file}, a CommonJS module exporting "${task.id}".`
+      task.targetPaths = [file]
+      task.expectedWorkspaceChanges = [`Add ${file}`]
+      task.expectedOutputs = [{ type: 'project', id: 'project', required: true }]
+      task.requiredCommands = scenario === 'preview' ? [] : [{ command: moduleTest(task.id) }]
+    }
+  } else if (scenario !== 'conflict' && scenario !== 'retry') {
     tasks[1].expectedOutputs = [{ type: 'project', id: 'output', required: true }]
     if (scenario !== 'empty') tasks[1].targetPaths = ['sample.txt']
   }
@@ -184,9 +208,26 @@ async function dispatch(imageId: string, scenario: Scenario = 'conflict') {
     const turn = script.get(data.model) ?? 0
     script.set(data.model, turn + 1)
     if (data.model === 'planner') return !turn ? response('plan_tasks', { reasoning: 'Observe', tasks }) : response()
+    if (scenario === 'preview') {
+      return turn ? response() : response('report_task_result', { status: 'blocked', summary: 'Stop before publishing' })
+    }
     if (imageId && !turn && (data.model === 'left' || data.model === 'right')) {
       if (script.has('left') && script.has('right')) ready()
       await copiesStarted
+    }
+    if (scenario === 'presets' && data.model !== 'observer') {
+      const file = data.model + '.cjs'
+      const command = moduleTest(data.model)
+      if (!turn) return response('fs_write', { path: file, content: moduleSource(data.model) })
+      if (turn === 1) return response('bash', { command })
+      if (turn !== 2) return response()
+      const { exitCode, output } = JSON.parse(data.messages.at(-1).content)
+      return response('report_task_result', {
+        status: exitCode === 0 ? 'complete' : 'failed', summary: file,
+        filesChanged: [{ path: file, action: 'created' }], commandsRun: [{ command, exitCode }],
+        acceptanceResults: [{ criterion: CODE_TASK_RUNNABLE_ACCEPTANCE_CRITERION, passed: exitCode === 0,
+          evidence: `${command} exited ${exitCode} ${output ?? ''}` }],
+      })
     }
     if (!turn && data.model === 'left') return response('bash', { command: 'printf left > sample.txt' })
     if (!turn && data.model === 'right') {
@@ -206,13 +247,15 @@ async function dispatch(imageId: string, scenario: Scenario = 'conflict') {
     observed.push(event)
     if (event.type === 'dispatch.plan.pending') setImmediate(() => pending.approve(event.pendingPlan.id))
   })
-  const sent = await conversations.sendMessage({ conversationId: id, content: 'Coordinate observations.' })
+  const content = scenario === 'preview' ? '完成两份模块并提供部署预览链接。'
+    : presets ? 'Create left.cjs and right.cjs and test each module.' : 'Coordinate observations.'
+  const sent = await conversations.sendMessage({ conversationId: id, content })
   try {
     await vi.waitFor(() => {
       expect(observed.find(event => event.type === 'run.end' && event.runId === sent.runIds[0])).toBeDefined()
     }, { timeout: 20_000, interval: 20 })
     const ends = observed.filter(event => event.type === 'dispatch.end')
-    return { target, script, ends, observed, parentRunId: sent.runIds[0] }
+    return { target, script, ends, observed, parentRunId: sent.runIds[0], tasks }
   } finally {
     ready()
     unsubscribe()
@@ -324,4 +367,50 @@ it('guards the real merge and project publication against a second stale copy', 
 
 it.skipIf(!image)('detects the same conflict with two offline containers and real shell verification', async () => {
   assertConflict(await dispatch(image!))
+}, 30_000)
+
+it('keeps deployment on serialized writers when only the original request asks for a preview', async () => {
+  const start = vi.spyOn(worker, 'startIsolatedWorker').mockRejectedValue(new Error('Unexpected worker'))
+  const result = await dispatch('configured', 'preview')
+  expect(start).not.toHaveBeenCalled()
+  const requests = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+  const prompt = requests[0].messages[0].content
+  expect(prompt.match(/## 本地 workspace 规划规则/g)).toHaveLength(1)
+  expect(prompt).not.toContain('这类本地代码任务不要声明 expectedOutputs')
+  for (const name of ['left', 'right']) {
+    const request = requests.find(r => r.model === name)
+    const tools = request.tools.map((tool: { function: { name: string } }) => tool.function.name)
+    expect(tools).toEqual(expect.arrayContaining(writerTools(name)))
+  }
+  expect(result.observed.filter(e => e.type === 'dispatch.start' || (e.type === 'dispatch.end' && e.status !== 'skipped'))
+    .map(e => e.type)).toEqual(['dispatch.start', 'dispatch.end', 'dispatch.start', 'dispatch.end'])
+})
+
+it.each(image ? ['mock', 'docker'] : ['mock'])('runs local-code and all-purpose in parallel without exposing deployment (%s)', async mode => {
+  const start = mode === 'mock' ? simulateCopies().start : vi.spyOn(worker, 'startIsolatedWorker')
+  const result = await dispatch(mode === 'mock' ? 'configured' : image!, 'presets')
+  expect(start).toHaveBeenCalledTimes(2)
+  expect(result.ends.map(event => event.status), JSON.stringify(result.ends)).toEqual(['complete', 'complete', 'complete'])
+  const { dispatchAttempts } = client.schema
+  const attempts = client.db.select().from(dispatchAttempts).where(eq(dispatchAttempts.parentRunId, result.parentRunId)).all()
+  const requests = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    .filter(request => ['left', 'right'].includes(request.model))
+  // The response barrier above cannot open until both writers have sent their first request.
+  expect(requests.slice(0, 2).map(request => request.model).sort()).toEqual(['left', 'right'])
+  for (const task of result.tasks.slice(0, 2)) {
+    expect(attempts.filter(row => row.taskId === task.id)).toMatchObject([{ status: 'complete', commandChecks: ['succeeded'] }])
+    const original = writerTools(task.id)
+    const calls = requests.filter(request => request.model === task.id)
+    expect(calls).toHaveLength(4)
+    for (const call of calls) {
+      const tools = call.tools.map((tool: { function: { name: string } }) => tool.function.name)
+      expect(tools).toEqual(expect.arrayContaining([...original.filter(tool => !tool.startsWith('deploy_')), 'report_task_result']))
+      expect(tools).not.toContain('deploy_workspace')
+      expect(tools).not.toContain('deploy_artifact')
+    }
+    const agent = client.db.select().from(client.schema.agents).where(eq(client.schema.agents.id, task.agentId)).get()
+    expect(agent?.toolNames).toEqual(original)
+    expect(readFileSync(path.join(path.dirname(result.target), task.id + '.cjs'), 'utf8')).toBe(moduleSource(task.id))
+  }
+  expect(result.observed.filter(event => event.type === 'artifact.create' && event.artifact.type === 'project')).toHaveLength(2)
 }, 30_000)

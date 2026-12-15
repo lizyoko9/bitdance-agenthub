@@ -114,6 +114,20 @@ describe('Custom adapter optional request policy', () => {
     }))
   })
 
+  it.each(['deploy_workspace', 'deploy_artifact'])('refuses a hidden %s call from an offline dispatch', async name => {
+    fetchMock.mockResolvedValueOnce(toolResponse('tool_calls', name))
+    const executeIsolatedTool = vi.fn()
+    const events = await consume(new CustomAgentAdapter(), input({
+      toolNames: ['bash', 'report_task_result'], isolatedDispatch: true, executeIsolatedTool,
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'tool.result', isError: true, result: expect.objectContaining({ kind: 'policy_denied', toolName: name }),
+    }))
+    expect(events.some(e => e.type === 'tool.call' || e.type === 'deploy.status')).toBe(false)
+    expect(executeIsolatedTool).not.toHaveBeenCalled()
+    expect(tools.execute).not.toHaveBeenCalled()
+  })
+
   it('rechecks host authorization when execution resumes after publishing a tool call', async () => {
     fetchMock.mockResolvedValueOnce(toolResponse())
     let authorized = true
