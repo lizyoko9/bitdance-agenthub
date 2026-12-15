@@ -8,6 +8,7 @@ import type { DispatchPlanItem, TaskResultReport } from '@/shared/types'
 import {
   evaluateSelfReportedTaskResult,
   evaluateTaskResultReport,
+  evidenceForTaskAttempt,
   isTaskResultReportToolName,
   readTaskResultReportFromToolResult,
 } from './task-result-report'
@@ -70,6 +71,70 @@ describe('isTaskResultReportToolName', () => {
     expect(isTaskResultReportToolName('mcp__agenthub__report_task_result')).toBe(true)
     expect(isTaskResultReportToolName('codex_mcp_agenthub_report_task_result')).toBe(true)
     expect(isTaskResultReportToolName('write_artifact')).toBe(false)
+  })
+})
+
+describe('retry evidence', () => {
+  const code = task({ taskKind: 'code', task: 'Implement frontend' })
+  const passed = { command: 'node --test', cwd: frontend, exitCode: 0, timedOut: false, isError: false }
+  const failed = { ...passed, exitCode: 1, isError: true }
+  const empty = { fileWrites: [], commands: [] }
+
+  it('does not inherit a prior success or an obsolete failure after its repair', () => {
+    const next = evidenceForTaskAttempt(code, { ...empty, commands: [failed, passed] }, empty, workspace)
+    expect(next.commands).toEqual([])
+    expect(evaluateTaskResultReport(code, completeReport, next, workspace)).toMatchObject({
+      ok: false, error: expect.stringContaining('missing successful runnable verification'),
+    })
+  })
+
+  it('retains a failing check until a real same-directory repair and leaves raw evidence intact', () => {
+    const probe = { ...failed, command: 'ls frontend/node_modules' }
+    const prior = { ...empty, commands: [probe, failed] }
+    const next = evidenceForTaskAttempt(code, prior, { ...empty, commands: [
+      { ...passed, cwd: 'backend' }, { ...passed, prepare: true },
+    ] }, workspace)
+    expect(next.commands).not.toContain(probe)
+    expect(prior.commands).toEqual([probe, failed])
+    expect(evaluateTaskResultReport(code, completeReport, next, workspace)).toMatchObject({
+      ok: false, error: expect.stringContaining('frontend'),
+    })
+    const repaired = evidenceForTaskAttempt(code, next, { ...empty, commands: [{ ...passed, cwd: 'frontend' }] }, workspace)
+    expect(evaluateTaskResultReport(code, completeReport, repaired, workspace)).toEqual({ ok: true })
+  })
+
+  it('preserves declared checks even if the command looks like a probe', () => {
+    const required = { command: 'ls expected', cwd: 'frontend' }
+    const plan = task({ requiredCommands: [required] })
+    const prior = { ...empty, commands: [{ ...failed, ...required }] }
+    const next = evidenceForTaskAttempt(plan, prior, { ...empty, commands: [passed] }, workspace)
+    expect(evaluateTaskResultReport(plan, completeReport, next, workspace)).toMatchObject({
+      ok: false, error: expect.stringContaining('failed command evidence'),
+    })
+  })
+
+  it('does not erase current failures, timeouts, or incomplete execution records', () => {
+    const probe = { ...failed, command: 'ls missing' }
+    const current = evidenceForTaskAttempt(code, empty, { ...empty, commands: [passed, probe] }, workspace)
+    expect(evaluateTaskResultReport(code, completeReport, current, workspace).ok).toBe(false)
+    for (const failure of [{ ...probe, timedOut: true }, { ...probe, exitCode: null }, { ...probe, exitCode: 0 },
+      { ...probe, cwd: '../outside' }]) {
+      const next = evidenceForTaskAttempt(code, { ...empty, commands: [failure] }, { ...empty, commands: [passed] }, workspace)
+      expect(evaluateTaskResultReport(code, completeReport, next, workspace).ok).toBe(false)
+    }
+  })
+
+  it('recognizes standalone node tests but not printed, masked, or incidental command text', () => {
+    const check = (command: string) => evaluateTaskResultReport(code, completeReport, {
+      ...empty, commands: [{ ...passed, command }],
+    }, workspace).ok
+    for (const command of ['node --test', 'node --test test/a.test.js', 'cd frontend && node --test']) {
+      expect(check(command), command).toBe(true)
+    }
+    for (const command of ['echo node --test', 'node --test || true', 'node --test; true', 'node --test --help',
+      'node --test | cat', 'npm --version; echo test', 'node --test\ntrue']) {
+      expect(check(command), command).toBe(false)
+    }
   })
 })
 

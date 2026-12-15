@@ -135,6 +135,37 @@ export function evaluateSelfReportedTaskResult(
   return { ok: true }
 }
 
+// 文件随工作区延续。旧命令只留下待修复的验证失败，不能用之前的成功证明当前状态。
+export function evidenceForTaskAttempt(
+  task: DispatchPlanItem,
+  previous: RunToolEvidence,
+  current: RunToolEvidence,
+  workspace: WorkspaceRow,
+): RunToolEvidence {
+  const required = new Set(task.requiredCommands?.map(item => item.command.trim()))
+  const unresolved: RunCommandEvidence[] = []
+  for (const [key, command] of latestCommands(previous.commands, workspace)) {
+    if (!isFailedCommand(command)) continue
+    const check = required.has(command.command.trim()) || isVerificationCommand(command.command)
+    // 仅淘汰有明确非零退出码的普通命令。超时、中断或归属不明的失败仍需核对。
+    const exited = command.exitCode !== null && command.exitCode !== 0 && !command.timedOut
+    if (check || !exited || typeof key !== 'string') unresolved.push(command)
+  }
+  return {
+    fileWrites: [...previous.fileWrites, ...current.fileWrites],
+    commands: [...unresolved, ...current.commands],
+  }
+}
+
+function latestCommands(commands: RunCommandEvidence[], workspace?: WorkspaceRow) {
+  // 无法解析的目录不能和其他命令互相抵消。
+  const latest = new Map<string | RunCommandEvidence, RunCommandEvidence>()
+  for (const command of commands) {
+    if (!command.prepare) latest.set(commandKey(command.command, command.cwd, workspace) ?? command, command)
+  }
+  return latest
+}
+
 export function evaluateTaskResultReport(
   task: DispatchPlanItem,
   report: TaskResultReport | undefined,
@@ -156,17 +187,8 @@ export function evaluateTaskResultReport(
   }
 
   // 只看同一目录中完整命令的最后一次实际执行。准备步骤和自报都不能替代验证。
-  const latest = new Map<string, RunCommandEvidence>()
-  const failedCommands: RunCommandEvidence[] = []
-  for (const command of evidence.commands) {
-    if (command.prepare) continue
-    const key = commandKey(command.command, command.cwd, workspace)
-    if (key !== null) latest.set(key, command)
-    else if (isFailedCommand(command)) failedCommands.push(command)
-  }
-  for (const command of latest.values()) {
-    if (isFailedCommand(command)) failedCommands.push(command)
-  }
+  const latest = latestCommands(evidence.commands, workspace)
+  const failedCommands = [...latest.values()].filter(isFailedCommand)
   if (failedCommands.length > 0) {
     return {
       ok: false,
@@ -269,6 +291,11 @@ export function hasSuccessfulVerificationCommandEvidence(evidence: RunToolEviden
 }
 
 export function isVerificationCommand(command: string): boolean {
+  // 只认独立的 Node 测试调用，避免 echo、管道或后续成功命令掩盖实际退出状态。
+  const direct = command.trim().replace(/^cd[ \t]+[^;&|\r\n]+?[ \t]*&&[ \t]*/i, '')
+  if (/^node(?:\.exe)?[ \t]+--test(?:[ \t]|$)/i.test(direct)) {
+    return !/[;&|<>\r\n#\x60$]/.test(direct) && !/[ \t](?:--help|--version|-h|-v)(?:[ \t]|$)/.test(direct)
+  }
   const normalized = normalizeCommand(command)
   return (
     !isPrepareCommand(normalized) &&
@@ -345,7 +372,7 @@ function normalizeCommand(value: string): string {
 }
 
 const VERIFICATION_COMMAND_PATTERNS = [
-  /\b(?:pnpm|npm|yarn|bun)(?:\.cmd)?\b(?=.*\b(?:run\s+)?(?:build|test|lint|typecheck|check|compile)(?:\b|:))/i,
+  /\b(?:pnpm|npm|yarn|bun)(?:\.cmd)?\b(?=[^;&|]*\b(?:run\s+)?(?:build|test|lint|typecheck|check|compile)(?:\b|:))/i,
   /\b(?:tsc|tsc\.cmd)\b/i,
   /\bnext(?:\.cmd)?\s+build\b/i,
   /\bvite(?:\.cmd)?\s+build\b/i,

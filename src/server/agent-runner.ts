@@ -97,6 +97,7 @@ import { SEARCH_CONVERSATION_HISTORY_TOOL_NAME } from './tools/search-conversati
 import {
   evaluateSelfReportedTaskResult,
   evaluateTaskResultReport,
+  evidenceForTaskAttempt,
   isTaskResultReportToolName,
   readTaskResultReportFromToolResult,
   REPORT_TASK_RESULT_TOOL_NAME,
@@ -1490,7 +1491,7 @@ async function runChildTask(
     let continuationContext: string | null = null
     let lastEvaluation: ChildAttemptEvaluation | null = null
     const aggregate: RunExecutionResult = emptyRunExecutionResult()
-    const aggregateEvidence: RunToolEvidence = { fileWrites: [], commands: [] }
+    let attemptEvidence: RunToolEvidence = { fileWrites: [], commands: [] }
     const attemptRunIds: string[] = []
 
     for (let attempt = 1; attempt <= MAX_CHILD_TASK_ATTEMPTS; attempt++) {
@@ -1511,27 +1512,26 @@ async function runChildTask(
       const attemptEvaluation = await runChildTaskAttempt(task, prompt, ctx, slot, attempt, access)
       if (attemptEvaluation.rawResult.runId) attemptRunIds.push(attemptEvaluation.rawResult.runId)
       mergeRunExecutionResult(aggregate, attemptEvaluation.rawResult)
-      mergeRunToolEvidence(aggregateEvidence, attemptEvaluation.evidence)
+      attemptEvidence = evidenceForTaskAttempt(task, attemptEvidence, attemptEvaluation.evidence, ctx.workspace)
       const evaluatedResult = evaluateChildTaskResult(
         task,
         attemptEvaluation.rawResult,
-        aggregateEvidence,
+        attemptEvidence,
         ctx.workspace,
         attemptEvaluation.verificationResults,
       )
       let currentEvaluation: ChildAttemptEvaluation = {
         ...attemptEvaluation,
         result: { ...evaluatedResult, runIds: [...attemptRunIds] },
-        evidence: cloneRunToolEvidence(aggregateEvidence),
+        evidence: attemptEvidence,
       }
 
       let mergeFailed = false
       if (currentEvaluation.result.status === 'complete' && access.copy) {
         try {
-          aggregateEvidence.fileWrites = await access.copy.apply(
+          attemptEvidence.fileWrites = await access.copy.apply(
             currentEvaluation.result.runId!, ctx.signal, task, currentEvaluation.result.taskReport,
           )
-          currentEvaluation.evidence = cloneRunToolEvidence(aggregateEvidence)
         } catch (error) {
           mergeFailed = true
           currentEvaluation.result = {
@@ -1543,7 +1543,7 @@ async function runChildTask(
       }
       if (currentEvaluation.result.status === 'complete') {
         const projectArtifactId = await maybeCreateProjectArtifact({
-          evidence: aggregateEvidence,
+          evidence: attemptEvidence,
           conversationId: ctx.conversationId,
           agentId: task.agentId,
           taskId: task.id,
@@ -1761,18 +1761,6 @@ function mergeRunExecutionResult(target: RunExecutionResult, source: RunExecutio
   if (source.taskReport) target.taskReport = source.taskReport
 }
 
-function mergeRunToolEvidence(target: RunToolEvidence, source: RunToolEvidence): void {
-  target.fileWrites.push(...source.fileWrites)
-  target.commands.push(...source.commands)
-}
-
-function cloneRunToolEvidence(source: RunToolEvidence): RunToolEvidence {
-  return {
-    fileWrites: [...source.fileWrites],
-    commands: [...source.commands],
-  }
-}
-
 function mergeAttemptAggregate(
   result: DispatchTaskResult,
   aggregate: RunExecutionResult,
@@ -1976,6 +1964,7 @@ function buildContinuationPrompt(
     '<continuation>',
     `You are continuing the same dispatched task ${xmlAttr(task.id)}. This is attempt ${attempt}/${MAX_CHILD_TASK_ATTEMPTS}.`,
     'Do not restart from scratch if useful files already exist. Inspect the workspace, fix the missing or failing parts, run the relevant verification, and then call report_task_result.',
+    'Verify the current workspace again. Rerun unresolved checks with the same command and cwd. Earlier successes do not verify this attempt.',
     continuationContext,
     '</continuation>',
   ].join('\n')
@@ -3445,9 +3434,11 @@ async function buildSubAgentPrompt(
       'If this task is about local project source files, directly modify the current local workspace with file/command tools. Do not use write_artifact to store source files that should be written to disk.',
     'For expected_outputs with type="project", write the project files into the workspace with fs_write or bash; AgentHub will create and bind the project artifact automatically. Do not call write_artifact for project.',
     'For non-project expected_outputs, create the artifact with write_artifact and pass outputKey equal to that output id.',
-    'If no expected_outputs are declared, complete the task with a normal message; do not create an artifact just to satisfy status tracking.',
+    'If no expected_outputs are declared, skip artifact creation. The task report is still required.',
     'Satisfy every acceptance_criteria item when present.',
     'If evidence_contract is present, include matching filesChanged, commandsRun, tests, and/or acceptanceResults evidence in report_task_result.',
+    task.requiredEvidence?.length &&
+      'For each required_evidence item, use its exact text as a label in the corresponding evidence or summary and give the actual observation (path, cwd, command, exit code or result). If proof is missing, report failed or blocked. A label alone is not proof.',
     'For required_commands, you may run the command yourself, and AgentHub will also run it as a completion gate after your attempt. Use bash cwd instead of cd when running commands in subdirectories.',
     'If dependencies are missing, install them inside the workspace and continue; dependency installation is preparation, not completion evidence.',
     'If a required command fails, fix the issue and continue; do not report complete until the command can pass.',

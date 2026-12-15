@@ -164,7 +164,7 @@ afterAll(() => {
 })
 
 async function scenario(
-  tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' | 'expectedOutputs' | 'inputs' | 'requiredCommands'>>,
+  tasks: Array<Pick<DispatchPlanItem, 'id' | 'dependsOn' | 'expectedOutputs' | 'inputs' | 'requiredCommands' | 'targetPaths'>>,
   options: Partial<Worker> = {},
   request: { content?: string; manualReview?: boolean } = {},
 ) {
@@ -450,6 +450,37 @@ describe('AgentRunner DAG scheduling through real conversation services', () => 
       expect(prompt).not.toContain('<approved_revisions>')
     }
   })
+
+  it('retains files but retires a failed exploratory command on a freshly verified retry', async () => {
+    const fixture = await scenario([
+      { id: 'verify', targetPaths: ['evidence/verify.txt'], requiredCommands: [{ command: 'node --test check.cjs' }] },
+      { id: 'waiting' },
+      { id: 'publish', dependsOn: ['verify'] },
+    ], { writeEvidence: true })
+    await started(fixture, ['verify', 'waiting'])
+    const worker = fixture.workers.get('verify')!
+    worker.writeEvidence = false
+    const { runId, workspacePath } = worker.input!
+    writeFileSync(path.join(workspacePath, 'check.cjs'), 'require("node:assert").strictEqual(1 + 1, 2)')
+    evidence.recordRunCommand(runId, {
+      command: 'ls frontend/node_modules', cwd: workspacePath, exitCode: 1, isError: true, timedOut: false,
+    })
+    worker.finish.resolve()
+    await vi.waitFor(() => expect(terminal(fixture, 'verify')).toHaveLength(1), { timeout: 10000 })
+    expect(terminal(fixture, 'verify')[0]).toMatchObject({ status: 'complete' })
+    expect(fixture.events.filter(e => e.type === 'dispatch.start' && e.taskId === 'verify')).toHaveLength(2)
+    expect(worker.input!.prompt).toContain('ls frontend/node_modules')
+    const attempts = client.db.select().from(client.schema.dispatchAttempts)
+      .where(eq(client.schema.dispatchAttempts.parentRunId, fixture.rootId!)).all()
+      .filter(row => row.taskId === 'verify').sort((a, b) => a.attempt - b.attempt)
+    expect(attempts).toMatchObject([
+      { status: 'failed', error: expect.stringContaining('ls frontend/node_modules'), commandChecks: ['succeeded'] },
+      { status: 'complete', error: null, commandChecks: ['succeeded'] },
+    ])
+    await started(fixture, ['publish'])
+    for (const id of ['publish', 'waiting']) fixture.workers.get(id)!.finish.resolve()
+    expect((await fixture.ended.promise).status).toBe('complete')
+  }, 15000)
 
   it.each([false, true])('gates two directories independently and resumes only after repair (%s)', async (repair) => {
     const fixture = await scenario([
