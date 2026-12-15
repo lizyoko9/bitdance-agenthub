@@ -41,7 +41,7 @@ Agent Studio 的模板市场首版是静态蓝图：模板用于生成可编辑 
 | `apiKey` | string | — | `''` | 命名 provider 留空走 env var；`openai-compatible` 必填 per-agent key |
 | `apiBaseUrl` | string | — | `''` | Claude Code 可填 Anthropic 兼容 endpoint；Codex 仅可填 Codex/Responses 兼容 endpoint；Custom `openai-compatible` 必填 Chat Completions 兼容 endpoint |
 | `toolNames` | string[] | — | 全栈通用预设 | 当前可勾选：`write_artifact` / `deploy_artifact` / `deploy_workspace` / `read_artifact` / `read_attachment` / `ask_user` / `fs_read` / `fs_write` / `bash` |
-| `supportsVision` | boolean | — | `true` | 决定是否把图片 base64 注入 messages |
+| `supportsVision` | boolean | — | `true` | 决定是否将附加图片作为图像内容发送给模型 |
 | `avatar` | string | — | `'🤖'` | service 层默认（UI 当前不暴露） |
 | `isBuiltin` | boolean | — | `false` | service 写死，UI 不可改 |
 | `isOrchestrator` | boolean | — | `false` | service 写死，UI 不可改 |
@@ -54,11 +54,13 @@ Agent Studio 的模板市场首版是静态蓝图：模板用于生成可编辑 
 
 | Provider | UI label | 默认 modelId | Adapter 状态 |
 |---|---|---|---|
-| `deepseek` | DeepSeek | `deepseek-v4-flash` | ✅ 已接（OpenAI-compat）+ 支持 reasoning_content |
+| `deepseek` | DeepSeek | `deepseek-flash` | ✅ 已接（OpenAI-compat）+ 支持 reasoning_content |
 | `volcano-ark` | 火山方舟 (豆包) | `doubao-seed-2-0-lite-260428` | ✅ 已接（OpenAI-compat） |
 | `openai` | OpenAI | `gpt-4o` | ✅ 已接 |
 | `openai-compatible` | OpenAI-compatible | — | ✅ 已接；要求 per-agent `apiKey` + `apiBaseUrl` |
 | `anthropic` | Anthropic | `claude-opus-4-7` | ❌ buildClient 里 throw（TODO） |
+
+DeepSeek V4.1 Flash 使用官方名称 `deepseek-flash`。旧的官方 Custom 配置 `deepseek-v4-flash` 仅在请求与展示时解析为新名称，不重写已有配置、审批指纹或历史记录。其他端点和提供商保留用户填入的名称。本地历史预算保持 64K。用量汇总优先使用当次运行记录的模型。
 
 **OpenAI-compat 接入说明**：DeepSeek / 火山方舟都对外暴露 OpenAI-compatible Chat Completions API，所以共用 `openai` npm 包 + 改 `baseURL`。通义千问 compatible-mode、智谱、MiniMax、OpenRouter、SiliconFlow、Moonshot 等未内置 provider 应选择 `openai-compatible`，并填写该平台的 Chat Completions Base URL。详见 Spec 05 的「CustomAgentAdapter」一节。
 
@@ -266,7 +268,7 @@ zod 校验 body 在每个 route 文件内。
 ## 表单 UX 注意点
 
 - **新建 Custom agent 预填 system prompt**：创建态默认填入一段可编辑模板，强调先判断上下文、少而准地用工具、产物走 `write_artifact`、网页完成后 `deploy_artifact`、`fs_write` / `bash` 只在 workspace 范围内必要时使用。用户可直接替换
-- **Provider 切换重置 modelId**：避免 `provider=openai, modelId=deepseek-v4-flash` 这种串味；`openai-compatible` 默认 modelId 为空，强制用户填写目标平台模型名
+- **Provider 切换重置 modelId**：避免 `provider=openai, modelId=deepseek-flash` 这种串味；`openai-compatible` 默认 modelId 为空，强制用户填写目标平台模型名
 - **API key 输入是 password 类型 + autocomplete=off**：防止浏览器把它存进 form autofill
 - **错误提示就近显示**：submit 失败时在 footer 上方显示 inline red banner，不用 toast
 - **打开 / 切换 agent 时 reset 表单**：用 `useEffect([open, agent])` 重置 state，避免编辑 A 后切到编辑 B 时残留 A 的输入
