@@ -101,6 +101,74 @@ describe('Custom adapter optional request policy', () => {
     expect(events.at(-1)?.type).toBe('run.usage')
   })
 
+  describe('dispatch turn budget', () => {
+    const child = () => input({ authorizeDispatch: () => true, toolNames: ['bash', 'report_task_result'] })
+    const notes = (index: number) => {
+      const body = JSON.parse(String(fetchMock.mock.calls[index][1]?.body)) as { messages: RequestMessage[] }
+      return body.messages.filter(m => m.role === 'user' && m.content?.startsWith('<dispatch_budget>'))
+        .map(m => m.content)
+    }
+
+    it('leaves time for the report and explicit stop without accumulating reminders', async () => {
+      const adapter = new CustomAgentAdapter()
+      let turn = 0
+      fetchMock.mockImplementation(async () => {
+        turn++
+        if (turn === 32) return done()
+        if (turn === 31 && notes(30)[0]?.includes('report_task_result')) return toolResponse('tool_calls', 'report_task_result')
+        return toolResponse()
+      })
+      tools.execute.mockImplementation(async name => ({ ok: true, value: name === 'report_task_result'
+        ? { status: 'complete', summary: 'Verified.' } : { exitCode: 0 } }))
+      const events = await consume(adapter, child())
+      expect(fetchMock).toHaveBeenCalledTimes(32)
+      expect(notes(10)).toEqual([])
+      expect(notes(28)).toEqual([expect.stringContaining('4 responses left')])
+      expect(notes(30)).toEqual([expect.stringContaining('2 responses left')])
+      expect(notes(31)).toEqual([expect.stringContaining('Report received')])
+      expect(events.filter(event => event.type === 'tool.call' && event.toolName === 'report_task_result')).toHaveLength(1)
+      expect(events.at(-1)).toMatchObject({ type: 'run.usage', usage: { inputTokens: 310 } })
+    })
+
+    it('uses the effective cap, retries a rejected report, and never converts a final tool into success', async () => {
+      vi.stubEnv('AGENTHUB_CUSTOM_MAX_TURNS', '8')
+      const adapter = new CustomAgentAdapter({ maxTurns: 3 })
+      fetchMock.mockImplementation(async () => toolResponse('tool_calls', 'report_task_result'))
+      tools.execute.mockResolvedValueOnce({ ok: false, error: 'Invalid task result report' })
+        .mockResolvedValueOnce({ ok: true, value: { status: 'blocked', summary: 'Need input.' } })
+      await expect(consume(adapter, child())).rejects.toMatchObject({ code: 'iteration_limit', turns: 3 })
+      expect(notes(1)).toEqual([expect.stringContaining('2 responses left')])
+      expect(notes(1)[0]).not.toContain('Report received')
+      expect(notes(2)).toEqual([expect.stringContaining('Report received')])
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      fetchMock.mockImplementation(async () => done())
+      await consume(adapter, child())
+      expect(notes(3)[0]).not.toContain('Report received')
+    })
+
+    it('keeps the last-turn failure honest when no report was submitted', async () => {
+      fetchMock.mockImplementation(async () => toolResponse())
+      await expect(consume(new CustomAgentAdapter({ maxTurns: 2 }), child()))
+        .rejects.toMatchObject({ code: 'iteration_limit', turns: 2 })
+      expect(notes(1)).toEqual([expect.stringContaining('No report received')])
+      expect(tools.execute).toHaveBeenCalledTimes(2)
+    })
+
+    it('omits notes for ordinary runs, evaluation, and insufficient context', async () => {
+      for (const [options, patch] of [
+        [{}, { authorizeDispatch: undefined }],
+        [createEvalRequestPolicy(), {}],
+        [{ toolPolicy: createEvalToolPolicy(2) }, {}],
+        [{}, { modelId: 'gpt-4', prompt: 'a'.repeat(18000) }],
+      ] as const) {
+        fetchMock.mockClear().mockResolvedValueOnce(toolResponse()).mockResolvedValueOnce(done())
+        await consume(new CustomAgentAdapter({ ...options, maxTurns: 2 }), { ...child(), ...patch })
+        expect(notes(0)).toEqual([])
+        expect(notes(1)).toEqual([])
+      }
+    })
+  })
+
   it('denies an unadvertised Bash call before publishing or executing it in an ordinary run', async () => {
     fetchMock.mockResolvedValueOnce(toolResponse())
     const beforeTool = vi.fn()

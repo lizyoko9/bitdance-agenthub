@@ -402,6 +402,8 @@ it.each(image ? ['mock', 'docker'] : ['mock'])('runs local-code and all-purpose 
     const original = writerTools(task.id)
     const calls = requests.filter(request => request.model === task.id)
     expect(calls).toHaveLength(4)
+    expect(calls[0].messages.at(-1).content).toContain('use its exact text as a label')
+    expect(calls[3].messages.at(-1).content).toContain('Report received')
     for (const call of calls) {
       const tools = call.tools.map((tool: { function: { name: string } }) => tool.function.name)
       expect(tools).toEqual(expect.arrayContaining([...original.filter(tool => !tool.startsWith('deploy_')), 'report_task_result']))

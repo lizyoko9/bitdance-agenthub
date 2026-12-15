@@ -5,6 +5,7 @@ import type { ChatCompletionCreateParamsStreaming } from 'openai/resources/chat/
 
 import { newMessageId } from '@/server/ids'
 import { isDispatchConversationTool, isIsolatedWorkspaceTool } from '@/server/isolated-workspace-types'
+import { readTaskResultReportFromToolResult, REPORT_TASK_RESULT_TOOL_NAME } from '@/server/task-result-report'
 import { toolRegistry } from '@/server/tools/registry'
 import type { ToolContext, ToolResult } from '@/server/tools/types'
 import type { DeployStatusRecord, ModelProvider, StreamEvent } from '@/shared/types'
@@ -36,6 +37,25 @@ import type { AdapterAttachment, AdapterInput, AgentPlatformAdapter } from './ty
  */
 
 type ChatMessage = OpenAI.Chat.Completions.ChatCompletionMessageParam
+
+// A report is a tool call. The adapter still needs a separate response with an explicit stop.
+function dispatchBudgetNote(remaining: number, reported: boolean) {
+  if (!reported && remaining > 6) return
+  let instruction: string
+  if (reported) {
+    instruction = 'Report received. This is not a verification result. End now with a brief reply and no further tools.'
+  } else if (remaining === 1) {
+    instruction = 'No report received. There is no room for both a tool call and a final reply. State what remains incomplete without claiming success.'
+  } else if (remaining === 2) {
+    instruction = 'Call only report_task_result now. Report complete only if verified, otherwise failed or blocked with details. Then end with a reply without tools.'
+  } else {
+    instruction = 'Finish essential work and verification now. Reserve two responses for report_task_result and a final reply without tools. Report incomplete work honestly.'
+  }
+  return {
+    role: 'user' as const,
+    content: `<dispatch_budget>Hub: ${remaining} ${remaining === 1 ? 'response' : 'responses'} left including this one. ${instruction}</dispatch_budget>`,
+  }
+}
 
 type DeliveryCorrection =
   | { feedback: string; allowWrite: (args: unknown) => Promise<boolean> }
@@ -154,7 +174,10 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
     const progress = input.fileTaskPlan && !this.options.requestPolicy && textOnlyLimit === undefined
       ? new CustomFileTaskProgress(input.fileTaskPlan, input.workspacePath, !!isolatedTools)
       : undefined
-    const limits = this.contextBudgetEnabled || progress
+    const trackDispatchBudget = !!input.authorizeDispatch && allowedTools.has(REPORT_TASK_RESULT_TOOL_NAME)
+      && !this.options.requestPolicy && !this.options.toolPolicy && textOnlyLimit === undefined
+    let reported = false
+    const limits = this.contextBudgetEnabled || progress || trackDispatchBudget
       ? createCustomContextBudget(modelProvider, modelId, apiTools, this.options.requestSettings?.max_completion_tokens ?? undefined)
       : undefined
     const budget = this.contextBudgetEnabled ? limits : undefined
@@ -242,13 +265,15 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
       const client = defaultClient ?? buildClient(modelProvider, apiKey, input.apiBaseUrl, this.options, request?.fetch)
       // Only completed tool batches advance this loop outside the separate correction turn.
       let prepared = parameters
-      if (progress && limits && turn > 2 && !correction) {
+      const note = !correction && (trackDispatchBudget
+        ? dispatchBudgetNote(this.maxTurns - turn + 1, reported)
+        : turn > 2 && progress?.message())
+      if (note && limits) {
         // Without T02 the history is append-only. Count each retained message just once.
         if (!budget) {
           while (countedMessages < messages.length) estimatedTokens += estimateMessageTokens(messages[countedMessages++])
         }
-        const note = progress.message()
-        if (note && estimatedTokens + estimateMessageTokens(note) <= limits.maxInputTokens) {
+        if (estimatedTokens + estimateMessageTokens(note) <= limits.maxInputTokens) {
           prepared = { ...parameters, messages: [...messages, note] }
         }
       }
@@ -515,6 +540,9 @@ export class CustomAgentAdapter implements AgentPlatformAdapter {
           : await toolRegistry.execute(tc.name, args, ctx)
         const value = result.ok ? result.value : { error: result.error }
         const isError = !result.ok || result.isError === true
+        if (trackDispatchBudget && tc.name === REPORT_TASK_RESULT_TOOL_NAME && !isError && readTaskResultReportFromToolResult(value)) {
+          reported = true
+        }
         if (!correction) progress?.observe(tc.name, result)
         exchangeHadError ||= isError
 
