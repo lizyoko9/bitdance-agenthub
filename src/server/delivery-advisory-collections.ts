@@ -1,7 +1,7 @@
 import type { CollectionEvidence } from './delivery-advisory-evidence'
 import { verifyFactSet } from './delivery-advisory-facts'
 import { checkMarkdownCollection } from './delivery-advisory-markdown'
-import type { BoundCollectionCheck, CollectionRule } from './delivery-validation-engine'
+import type { BoundCollectionCheck, CollectionIntent, CollectionRule } from './delivery-validation-engine'
 
 type Outcome = ReturnType<BoundCollectionCheck['run']>
 type Read = Parameters<BoundCollectionCheck['run']>[0]
@@ -83,8 +83,10 @@ function compareMarkdown(
 function evaluateCollection(rule: CollectionRule, evidence: CollectionEvidence, read: Read, step: () => void): Outcome {
   const { records, constraint, lines } = evidence
   // Unsupported source mappings must never produce a failure against the deliverable.
-  const verified = rule.kind === 'match_facts' ? verifyFactSet(records, rule.key, constraint, lines, step) : undefined
+  const verified = rule.kind === 'match_facts' || records.length > 0
+    ? verifyFactSet(records, rule.key, constraint, lines, step) : undefined
   if (verified && !verified.ok) return unsure(verified.reason)
+  if (rule.kind === 'match_collection' && verified && !verified.complete) return unsure('无法核实跨文件规则的事实引用。')
   const left = indexRows(read, rule.input, rule.collection, rule.key, step)
   if ('status' in left) return left
   if (rule.kind === 'match_collection') {
@@ -111,9 +113,12 @@ function evaluateCollection(rule: CollectionRule, evidence: CollectionEvidence, 
   return left.entries.size ? { status: 'pass', location: left.at } : unsure('没有可核对的记录。', left.at)
 }
 
-export function collectionCheck(rule: CollectionRule, evidence?: CollectionEvidence): BoundCollectionCheck {
+export function collectionCheck(
+  intent: CollectionIntent, bound?: { rule: CollectionRule; evidence: CollectionEvidence },
+): BoundCollectionCheck {
   return {
-    kind: 'collection', id: rule.id, requirementId: rule.requirementId, title: rule.title,
-    run: (read, step) => evidence ? evaluateCollection(rule, evidence, read, step) : unsure('缺少可核实的来源、约束或交付目标。'),
+    kind: 'collection', id: intent.id, requirementId: bound?.rule.requirementId ?? intent.requirementId ?? '', title: intent.title,
+    run: (read, step) => bound ? evaluateCollection(bound.rule, bound.evidence, read, step)
+      : unsure('无法唯一核实来源、约束或交付目标。'),
   }
 }

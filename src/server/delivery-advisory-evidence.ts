@@ -1,6 +1,8 @@
 import { z } from 'zod'
 
-import type { AdvisoryEvidence, CollectionRule, DeliveryValidationContext } from './delivery-validation-engine'
+import {
+  collectionSchema, type AdvisoryEvidence, type CollectionIntent, type CollectionRule, type DeliveryValidationContext,
+} from './delivery-validation-engine'
 import { supportsDeliveryHeading } from './file-delivery-plan'
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/)
@@ -58,6 +60,33 @@ function requiresUniqueKey(text: string, key: string) {
   })
 }
 
+type Citation = z.infer<typeof constraint>
+type Comparison = Extract<CollectionIntent, { kind: 'match_collection' }>
+
+function markdownScope(rule: Comparison, clauses: string[], context: DeliveryValidationContext, path: string) {
+  const matches = clauses.filter(part => cites(part, path, true) &&
+    cites(part.toLowerCase(), rule.key.toLowerCase()) && cites(part, rule.value))
+  if (matches.length !== 1) return
+  const [clause] = matches
+  if (negated.test(clause.replace(/零.{0,12}(?:无需|不必)(?:列入|列出|展示|显示)/u, ''))) return
+  const labels = [...clause.matchAll(/在\s*(.{1,184}?)\s*(?:小节|章节)/gu)]
+  if (labels.length > 1) return
+  const heading = rule.heading ?? labels[0]?.[1].replace(/^[「“"'`]|[」”"'`]$/gu, '')
+  if (!heading || !supportsDeliveryHeading(clause, context.inputs, path, heading)) return
+  const signed = /(?:带符号|正负号|\bsigned\b|explicit sign)/iu.test(clause)
+  const nonzero = /(?:非零|零.{0,12}(?:无需|不必|不列|不展示)|\bnon[- ]?zero\b|omit zeros?)/iu.test(clause)
+  if ((rule.signed !== undefined && rule.signed !== signed) || (rule.nonzero !== undefined && rule.nonzero !== nonzero)) return
+  return { heading, signed, nonzero }
+}
+
+// With two JSON files, field names elsewhere in the sentence do not establish file roles.
+function namesArray(text: string, path: string, array: string, context: DeliveryValidationContext) {
+  if (!cites(text, path, true) || text.indexOf(path) !== text.lastIndexOf(path)) return false
+  const suffix = text.slice(text.indexOf(path) + path.length)
+  const next = context.inputs.map(item => suffix.indexOf(item.path)).filter(index => index >= 0)
+  return cites(suffix.slice(0, Math.min(suffix.length, ...next)), array)
+}
+
 export function bindAdvisoryEvidence(data: AdvisoryEvidence, context: DeliveryValidationContext, background: Set<string>) {
   const lines = new Map(context.requirements.filter(item => !background.has(item.id)).map(item => [item.id, item.quote]))
   const facts = indexUnique(data.facts ?? [], fact, 'id')
@@ -68,18 +97,13 @@ export function bindAdvisoryEvidence(data: AdvisoryEvidence, context: DeliveryVa
     const line = lines.get(item.requirementId)
     return !!line && !!item.quote.trim() && line.indexOf(item.quote) >= 0 && line.indexOf(item.quote) === line.lastIndexOf(item.quote)
   }
-  const target = (alias: string) => {
-    const binding = targets.get(alias)
-    const input = context.inputs.find(item => item.alias === alias)
-    if (!binding || !input || !cites(lines.get(binding.requirementId) ?? '', input.path, true)) return
-    return { input, binding }
-  }
+  const inputs = context.inputs
 
-  function bind(rule: CollectionRule): CollectionEvidence | undefined {
-    const requirement = constraints.get(rule.constraintId)
-    const primary = target(rule.input)
-    if (!requirement || requirement.requirementId !== rule.requirementId || !cited(requirement) ||
-      primary?.input.format !== 'json') return
+  function candidate(rule: CollectionIntent, requirement: Citation, records: CollectionEvidence['records']) {
+    if (rule.constraintId && rule.constraintId !== requirement.id) return
+    if (rule.requirementId && rule.requirementId !== requirement.requirementId &&
+      !(rule.kind === 'match_facts' && !rule.constraintId && records.some(f => f.requirementId === rule.requirementId))) return
+    if (!cited(requirement)) return
     const text = requirement.quote
     const line = lines.get(requirement.requirementId)!
     const start = line.indexOf(text)
@@ -87,54 +111,108 @@ export function bindAdvisoryEvidence(data: AdvisoryEvidence, context: DeliveryVa
     if (start && !/[。；;！？!?.]$/u.test(line.slice(0, start).trimEnd())) return
     if (line.slice(start + text.length).trimStart() && !/[。；;！？!?.]$/u.test(text.trimEnd()) &&
       !/^[。；;！？!?.]/u.test(line.slice(start + text.length).trimStart())) return
-    // A different target elsewhere on the line cannot supply this collection's field mapping.
-    const declarations = text.split(sentenceBreak).filter(part =>
-      cites(part, primary.input.path, true) && cites(part, rule.collection) && cites(part, rule.key) && !negated.test(part))
-    if (!declarations.length) return
+    const clauses = text.split(sentenceBreak)
+    const declarations = clauses.filter(part =>
+      cites(part, rule.collection) && cites(part, rule.key) && !negated.test(part))
+    const second = rule.kind === 'match_collection' ? rule.otherCollection : undefined
+    const sameArray = second === rule.collection
+    const primary = inputs.filter(input => input.format === 'json' && declarations.some(part =>
+      second && !sameArray ? namesArray(part, input.path, rule.collection, context) : cites(part, input.path, true)))
+    if (sameArray && primary.length === 2) {
+      // The comparison is symmetric when both JSON files declare the same array name.
+      if (rule.input === primary[1].alias || (rule.kind === 'match_collection' && rule.otherInput === primary[0].alias)) {
+        primary.reverse()
+      }
+      primary.pop()
+    }
+    if (primary.length !== 1) return
+    const input = primary[0].alias
+    const scope = declarations.filter(part => cites(part, primary[0].path, true))
+    const base = { id: rule.id, title: rule.title, constraintId: requirement.id, requirementId: requirement.requirementId,
+      input, collection: rule.collection, key: rule.key }
     let mapping = text
+    if (records.length) {
+      const fields = new Set(records.flatMap(record => Object.keys(record.values)))
+      const matches = scope.filter(part => [...fields].every(field => cites(part, field)))
+      if (matches.length !== 1) return
+      mapping = matches[0]
+    }
+
+    let resolved: CollectionRule
+    if (rule.kind === 'match_collection') {
+      if (rule.value === rule.key || !scope.some(part => cites(part, rule.value))) return
+      const others = inputs.filter(other => other.alias !== input &&
+        (second ? other.format === 'json' && scope.some(part =>
+          sameArray ? cites(part, other.path, true) : namesArray(part, other.path, second, context))
+          : other.format === 'markdown' && cites(text, other.path, true)))
+      if (others.length !== 1) return
+      const [other] = others
+      const swapped = other.format === 'markdown' && rule.input === other.alias
+      if ((rule.input && rule.input !== (swapped ? other.alias : input)) ||
+        (rule.otherInput && rule.otherInput !== (swapped ? input : other.alias))) return
+      const comparison = { ...base, kind: rule.kind, otherInput: other.alias, value: rule.value }
+      if (second) {
+        if (rule.heading || rule.signed || rule.nonzero || rule.factIds) return
+        if (!scope.some(clause =>
+          cites(clause, other.path, true) && cites(clause, rule.value) && cites(clause, second) &&
+          !/(?:不一致|不匹配|不相等)/u.test(clause) &&
+          /(?:一致|相同|匹配|相等|\b(?:match|same|equal|agree|identical)\b)/iu.test(clause))) return
+        resolved = { ...comparison, otherCollection: second }
+      } else {
+        const options = markdownScope(rule, clauses, context, other.path)
+        if (!options) return
+        resolved = { ...comparison, ...options }
+      }
+    } else {
+      if (rule.input && rule.input !== input) return
+      if (rule.kind === 'unique_by') {
+        if (!requiresUniqueKey(text, rule.key)) return
+        resolved = { ...base, kind: rule.kind }
+      } else {
+        resolved = { ...base, kind: rule.kind, factIds: records.map(item => item.id) }
+      }
+    }
+    const parsed = collectionSchema.safeParse(resolved)
+    if (parsed.success) return { rule: parsed.data, evidence: { records, constraint: mapping, lines }, requirement }
+  }
+
+  function bind(rule: CollectionIntent) {
     const records: CollectionEvidence['records'] = []
-    if (rule.kind === 'unique_by') {
-      if (!requiresUniqueKey(text, rule.key)) return
-    } else if (rule.kind === 'match_facts') {
-      if (new Set(rule.factIds).size !== rule.factIds.length) return
-      for (const name of rule.factIds) {
+    if (rule.kind !== 'unique_by' && (rule.kind === 'match_facts' || rule.factIds)) {
+      const ids = rule.factIds ?? [...facts.keys()]
+      if (!ids.length || new Set(ids).size !== ids.length) return
+      if ((!rule.factIds || rule.kind === 'match_collection') && ids.length !== data.facts?.length) return
+      for (const name of ids) {
         const record = facts.get(name)
         if (!record || !cited(record) || !Object.hasOwn(record.values, rule.key)) return
         const fields = Object.keys(record.values)
         if (fields.length < 2 || fields.length > 16) return
         records.push(record)
       }
-      const fields = new Set(records.flatMap(record => Object.keys(record.values)))
-      const matches = declarations.filter(part => [...fields].every(field => cites(part, field)))
-      if (matches.length !== 1) return
-      mapping = matches[0]
-    } else {
-      const other = target(rule.otherInput)
-      if (!other || other.input.alias === primary.input.alias || !cites(text, other.input.path, true) ||
-        !cites(text, rule.value) || rule.value === rule.key) return
-      if (other.input.format === 'json') {
-        const second = rule.otherCollection
-        if (!second || rule.heading || rule.signed || rule.nonzero) return
-        if (!declarations.some(clause =>
-          cites(clause, other.input.path, true) && cites(clause, rule.value) && cites(clause, second) &&
-          !/(?:不一致|不匹配|不相等)/u.test(clause) &&
-          /(?:一致|相同|匹配|相等|\b(?:match|same|equal|agree|identical)\b)/iu.test(clause))) return
-      } else if (other.input.format === 'markdown') {
-        const heading = rule.heading
-        if (!heading || rule.otherCollection || !declarations.some(part => cites(part, rule.value))) return
-        const clause = text.split(sentenceBreak).find(part =>
-          cites(part, other.input.path, true) && supportsDeliveryHeading(part, context.inputs, other.input.path, heading))
-        if (!clause || !cites(clause.toLowerCase(), rule.key.toLowerCase()) || !cites(clause, rule.value)) return
-        const signed = /(?:带符号|正负号|\bsigned\b|explicit sign)/iu.test(clause)
-        const nonzero = /(?:非零|零.{0,12}(?:无需|不必|不列|不展示)|\bnon[- ]?zero\b|omit zeros?)/iu.test(clause)
-        if (!!rule.signed !== signed || !!rule.nonzero !== nonzero) return
-      } else return
-      used.add(other.binding)
     }
-    used.add(requirement)
-    used.add(primary.binding)
-    for (const item of records) used.add(item)
-    return { records, constraint: mapping, lines }
+    let selected: ReturnType<typeof candidate>
+    for (const requirement of constraints.values()) {
+      const match = candidate(rule, requirement, records)
+      if (!match) continue
+      if (selected) return
+      selected = match
+    }
+    if (!selected) return
+    const aliases = [selected.rule.input]
+    if (selected.rule.kind === 'match_collection') aliases.push(selected.rule.otherInput)
+    const bindings = []
+    if (data.deliverables?.length) {
+      for (const alias of aliases) {
+        const binding = targets.get(alias)
+        const input = inputs.find(entry => entry.alias === alias)
+        if (!binding || !input || !cites(lines.get(binding.requirementId) ?? '', input.path, true)) return
+        bindings.push(binding)
+      }
+    }
+    for (const item of [selected.requirement, ...bindings]) used.add(item)
+    // Agreement between two outputs cannot certify that either matches the source.
+    if (rule.kind === 'match_facts') for (const item of records) used.add(item)
+    return selected
   }
 
   function unused() {

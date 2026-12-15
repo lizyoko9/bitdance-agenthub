@@ -247,7 +247,7 @@ const advisoryEnvelope = draftSchema.extend({
 
 const field = z.string().regex(/^[\p{L}\p{N}_-]{1,128}$/u)
 const collectionFields = { ...namedRuleFields, constraintId: identifier, input: identifier, collection: field, key: field }
-const collectionSchema = z.discriminatedUnion('kind', [
+export const collectionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ ...collectionFields, kind: z.literal('unique_by') }),
   z.strictObject({ ...collectionFields, kind: z.literal('match_facts'), factIds: z.array(identifier).min(1).max(MAX_RULES) }),
   z.strictObject({
@@ -256,6 +256,14 @@ const collectionSchema = z.discriminatedUnion('kind', [
   }),
 ])
 export type CollectionRule = z.infer<typeof collectionSchema>
+const inferred = { input: true, constraintId: true, requirementId: true } as const
+const [uniqueBy, matchFacts, matchCollection] = collectionSchema.options
+const collectionIntent = z.discriminatedUnion('kind', [
+  uniqueBy.partial(inferred),
+  matchFacts.partial({ ...inferred, factIds: true }),
+  matchCollection.partial({ ...inferred, otherInput: true }).extend({ factIds: matchFacts.shape.factIds.optional() }),
+])
+export type CollectionIntent = z.infer<typeof collectionIntent>
 export type AdvisoryEvidence = Pick<z.infer<typeof advisoryEnvelope>, 'facts' | 'constraints' | 'deliverables'>
 
 export interface BoundCollectionCheck {
@@ -269,19 +277,29 @@ export interface BoundCollectionCheck {
 // A tool-free suggestion has no activation path. Formal revisions always use parseDeliveryDraft directly.
 export function parseAdvisoryDraft(text: string, context: DeliveryValidationContext) {
   const envelope = advisoryEnvelope.parse(readBoundedDraft(text))
+  const explicitIds = new Set(envelope.rules.flatMap(rule =>
+    isObject(rule) && typeof rule.id === 'string' ? [rule.id] : []))
   const seen = new Set<string>()
   const accepted: DeliveryRule[] = []
-  const collections: { index: number; rule: CollectionRule }[] = []
+  const collections: { index: number; rule: CollectionIntent }[] = []
   const rejected: { position: number; ruleId?: string; requirementId?: string }[] = []
   for (const [index, raw] of envelope.rules.entries()) {
     const rule = isObject(raw) ? raw : {}
-    const ruleId = identifier.safeParse(rule.id).data
+    const collection = rule.kind === 'unique_by' || rule.kind === 'match_facts' || rule.kind === 'match_collection'
+    let ruleId = identifier.safeParse(rule.id).data
+    if (collection && rule.id === undefined) {
+      ruleId = `collection-${index + 1}`
+      while (explicitIds.has(ruleId)) ruleId += '_'
+    }
     if (ruleId && seen.has(ruleId)) throw new Error('Duplicate advisory rule ID')
     if (ruleId) seen.add(ruleId)
     try {
-      if (rule.kind === 'unique_by' || rule.kind === 'match_facts' || rule.kind === 'match_collection') {
-        const parsed = collectionSchema.parse(rule)
-        if (!context.requirements.some(item => item.id === parsed.requirementId)) throw new Error('Unknown source line')
+      if (collection) {
+        const title = rule.kind === 'unique_by' ? '记录键唯一' : rule.kind === 'match_facts' ? '来源记录核对' : '跨文件核对'
+        const parsed = collectionIntent.parse({ id: ruleId, title, ...rule })
+        if (parsed.requirementId && !context.requirements.some(item => item.id === parsed.requirementId)) {
+          throw new Error('Unknown source line')
+        }
         collections.push({ index: accepted.length + collections.length, rule: parsed })
       } else if (rule.kind === 'function' && Object.hasOwn(rule, 'input')) {
         // Narrowing the scope proves that every expression branch uses only the repeated alias.

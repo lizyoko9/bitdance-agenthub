@@ -112,8 +112,18 @@ export function verifyFactSet(
       }
       records.set(fact.requirementId, items)
     }
-    const quote = fact.quote.trim().replace(/[。；;.]$/u, '').trim().replace(/^[-*+]\s+/u, '')
-    if (!records.get(fact.requirementId)?.delete(quote) || !recordMatches(quote, fact, key, labels, step)) {
+    const entries = records.get(fact.requirementId)!
+    let quote = fact.quote.trim().replace(/[。；;.]$/u, '').trim().replace(/^[-*+]\s+/u, '')
+    // A cited whole line is usable only when its declared total and all record boundaries are verifiable.
+    if (fact.quote.trim() === line.trim() && declaredCount(line.trim()) !== undefined) {
+      const matches = [...entries].filter(record => {
+        step()
+        return recordMatches(record, fact, key, labels, step)
+      })
+      if (matches.length !== 1) return { ok: false, reason: '无法在来源整行中唯一定位该记录。' }
+      quote = matches[0]
+    }
+    if (!entries.delete(quote) || !recordMatches(quote, fact, key, labels, step)) {
       return { ok: false, reason: '来源摘录无法核实同一条记录的键、字段及数值。' }
     }
   }
