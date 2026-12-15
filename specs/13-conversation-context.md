@@ -175,10 +175,11 @@ const history = await buildHistoryFor(agent.id, args.conversationId, {
 - **渐进披露**：始终给 catalog（每条 `name`+`description`）；**短 skill（≤ `INLINE_SKILL_TOKENS`=350 tok）内联全文**保证总是生效，长 skill 仅进 catalog。整条要么内联要么进 catalog，不截断单条、**不做 summarize**。
 - **内联预算**随模型上下文浮动 `skillInlineBudget = min(3000, ctx*8%)`、下限 1500；超预算的短 skill 降级为「仅 catalog」（不整条消失）。
 - **按 adapter 分策略**（loadable）：
-  - `custom`：catalog + 短 skill 内联，提供 `load_skill` 工具按需取长 skill；有有效 Skill 时自动把 `load_skill` 加入 `toolNames`（不占用户勾选）。
+  - `custom` 继续注入 catalog 和短 Skill 正文。有有效 Skill 时自动把 `load_skill` 加入 `toolNames`，不占用户勾选。
   - `codex`：同 custom 的文本注入（catalog + 内联，loadable=true）；`load_skill` 经 agenthub MCP bridge 暴露（`scripts/agenthub-codex-mcp.mjs` 注册 + 内部端点 `EXPOSED_TOOLS`），不走 `toolNames`。
   - `claude-code`：**不注入文本**，改由 adapter 把有效 skill 物化成 workspace `.claude/skills/agenthub-<run UUID>-<i>/SKILL.md`，临时唯一名称用于 `options.skills` 过滤，交 SDK 原生渐进披露（`Skill` 工具）；每次创建独占目录，校验父链并按资源身份非递归清理，避免并行 run 互相覆盖（见 spec 05）。AgentRunner 经 `AdapterInput.skills` 传解析结果。
-  - `load_skill` 作用域严格限定 agent 的**有效 Skill 集**（自选 ∪ 公共；集合外 id 拒绝，防越权）。
+  - 仅在有未内联条目且工具可用时，目录提示模型按「Skill 列表 → 导言和小节目录 → 目标小节」逐层加载。Custom 和 Codex 先用 `load_skill({ skillId, section: "index" })` 取有界的二级标题目录，再回传所选条目的 `section` 标识读取本节。无二级标题、目录未覆盖所需内容或需要全文时，保留 `load_skill({ skillId })`。详见 [工具约定](./07-tools.md#load_skill)。
+  - 每次 `load_skill` 都重新确认 agent 当前有效的 Skill 集。未绑定、已撤销或过期的小节标识均无法取得正文。
 - Skill **不扩权**：只影响行为策略，不改变用户配置的工具权限；安全/工具约束（第 3 段）优先级高于 Skill。
 
 ---

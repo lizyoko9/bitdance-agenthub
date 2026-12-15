@@ -96,9 +96,10 @@ interface AppState {
 | `artifact.create` | `artifacts[artifact.id] = artifact`（不在消息里插 `artifact_ref` part，那由 `part.start` 单独投递） |
 | `artifact.update` | 浅合并 `content` patch（TODO：当前没有 emitter，前端 reducer 已就绪） |
 | `deploy.status` | 不直接改 store；AgentRunner 会补发 `part.start(deploy_status)`，reducer 按普通 part 写入 |
-| `dispatch.plan` | 找该 runId 最新的 agent 消息作挂载点，创建 `DispatchState` |
-| `dispatch.start` | `taskStatus[taskId] = 'running'`，记 `childRunIds[taskId] = childRunId` |
-| `dispatch.end` | 优先通过 `parentRunId` 找 `dispatchesByRunId`，更新 `taskStatus[taskId]` 为 `complete` / `failed` / `aborted` / `skipped`；旧事件可用 `childRunId` 反查兜底 |
+| `dispatch.plan.pending` / `dispatch.plan.resolved` | 建立待审批卡片，审批回执仅处理当前 `pendingPlanId` |
+| `dispatch.plan` | 找该 runId 最新的 agent 消息作挂载点，重建本轮任务状态、尝试次数和原因 |
+| `dispatch.start` | 按新 `childRunId` 计一次尝试，标记为 `running` 并清除本任务旧原因 |
+| `dispatch.end` | 通过 `parentRunId` 定位计划，旧事件可用 `childRunId` 反查。只更新当前尝试的状态和有界错误摘要，跳过的任务可无子运行 |
 | `fs_write.pending` | `pendingWritesByConv[convId].push(pendingWrite)`（已存在的 id 不重复 push） |
 | `fs_write.resolved` | 从 `pendingWritesByConv[convId]` 移除 `pendingId`；ChatPanel 的清理 effect 会同步关掉对应 `diff:<pwId>` tab |
 | `skill_install.pending` | `pendingSkillInstallsByConv[convId].push(pendingInstall)`（已存在的 id 不重复 push） |
@@ -324,17 +325,13 @@ app/page.tsx
 - Spec 03：MessagePart 是 message.parts 元素，PartList 按 type 分发
 - Spec 04：Artifact 渲染在 `ArtifactPreviewPanel`，按 `content.type` 分发
 - Spec 06：DispatchState + DispatchPlanCard 是 Orchestrator 调度的前端表达
-## Orchestrator plan review UI
 
-`DispatchState` may include:
+## Orchestrator 计划审批与进度
 
-```typescript
-reviewStatus?: 'pending' | 'approved' | 'rejected'
-pendingPlanId?: string
-```
+沿用 `DispatchPlanCard`。用户可批准、拒绝，或直接在对话框输入修订意见。修订期间卡片暂时只读，后续计划需再次确认。审批请求使用当前 `pendingPlanId`，迟到的旧审批回执不能关闭新卡片。
 
-`dispatch.plan.pending` creates a dispatch card in review mode. `DispatchPlanCard` lets the user edit task text, agent assignment, `dependsOn`, `expectedOutputs`, `inputs`, and `acceptanceCriteria`. The card submits the full edited plan through `POST /api/conversations/:id/pending-dispatch-plans/:planId`.
+重启后服务端恢复的待审计划带 `recovered` 标记和新审批 ID。卡片提示用户重新确认，不自动执行。按会话和父运行绑定，即使浏览器没有旧运行信息也可提交修订。历史消息还未加载或不在分页窗口时，先在输入区上方显示同一张恢复卡片，消息可见后只在消息中显示。切换会话获取待审快照时，仅清理本会话已失效的审批，保留请求期间由事件流更新的计划。
 
-`dispatch.plan.resolved` removes the pending marker and records whether the review was approved or rejected. The existing `dispatch.plan` event switches the card into execution progress mode for the approved compiled plan.
+`DispatchState.taskAttempts` 表示前端在本轮计划中观察到的各任务尝试数。用 `seenChildRunIds` 排除重复开始和旧轮次的迟到结果。卡片原位提示未完成的依赖项和当前子运行的待答问题。失败、中止、跳过时将错误摘要作为纯文本显示，`taskReasons` 中每条最多 240 个 UTF-16 码元。连接需要重新同步或父运行已经结束但缺少子任务结果时，保留已知终态，给未确认的步骤显示原因并停止加载动画。
 
 Usage 消费：inputTokensIncludeCache=true 时 inputTokens 是完整 prompt；旧记录沿旧 input+cache 规则。消息徽章、useConversationUsageTotal 的总量/分组/ctx fallback 和 GET /api/usage/summary 使用共享纯函数，总量=完整 prompt+output；缓存计数仅作为其中明细。消息快照相等比较必须包含标记，不能依据当前 Agent 配置推断历史。

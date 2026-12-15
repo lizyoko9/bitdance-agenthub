@@ -200,6 +200,13 @@ INDEX idx_runs_parent ON (parent_run_id)
 
 **索引说明**：`idx_runs_parent` 用于 DispatchPlanCard 聚合子 run 状态（按 parent_run_id 拿子 run 列表）。
 
+### 调度尝试和审批记录
+
+两张表均通过 `parent_run_id → agent_runs.id` 关联父运行并级联删除，由启动自举与 schema 同步脚本幂等创建。
+
+- `dispatch_attempts` 以子运行 ID 为主键，`idx_dispatch_attempt` 唯一约束父运行、轮次、任务 ID 和尝试序号。记录执行者、模型 ID、起止时间、各命令检查结果与最多 512 个码元的错误摘要。用量与工具证据沿已有运行 ID 关联。仅 `running` 可更新为 `complete / failed / aborted / interrupted`，旧回执不能改写其他尝试。
+- `dispatch_reviews` 以本次审批 ID 为主键，`idx_dispatch_review_parent` 按父运行查询。记录轮次、所属进程、计划、修订、上下文指纹、创建时间和 `pending / approved / revised / rejected / interrupted` 状态。接管时以原 ID、进程与待审状态为条件，原子更换审批 ID。批准、修订或拒绝只能认领一次，修订消息与审批状态在同一事务保存。指纹不包含 API 密钥。
+
 **生命周期**：`queued → running → (complete|failed|aborted)`，单向流转，service 层 enforce 不允许回退。
 
 ---

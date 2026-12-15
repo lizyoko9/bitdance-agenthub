@@ -82,7 +82,7 @@ export const toolRegistry = buildRegistry()
 | `fs_write` | 写 workspace 内文本文件 | 写文件系统 | 需要生成 / 修改文件的 agent |
 | `bash` | 在 workspace 内跑 shell 命令 | 进程 / 文件系统 | 需要 git / 编译 / 测试的 agent |
 | `read_bash_output` | 搜索或按范围回读归档的 Bash stdout/stderr | 读私有输出归档 | 自动附加到启用归档且已配备 Bash 的普通 Custom Run |
-| `load_skill` | 按需加载已装备 Skill 的完整方法（渐进披露） | 读 DB | 自动可用（agent 选了 Skill 时；不占用户勾选），见 spec 13 |
+| `load_skill` | 按需加载已装备 Skill 的导言与目录、单节或全文 | 读 DB | 由有效 Skill 集决定，不占用户勾选。见 spec 13 |
 | `install_skill` | 从 GitHub 链接安装 Skill 到当前 agent | 出站 fetch + 写 DB + 审批门 | **opt-in 额外能力**，默认关闭、用户显式勾选，见 spec 16 + CLAUDE.md §5.5 |
 
 ### write_artifact
@@ -429,9 +429,14 @@ curl -s http://127.0.0.1:3000/health
 
 ### load_skill
 
-**用途**：渐进披露的按需加载——当 agent 装备的 Skill 较长、未内联进 system prompt 时，agent 调 `load_skill({ skillId })` 取完整方法正文。
+**按需读取**。Custom 和 Codex MCP 使用同一个 `load_skill` 工具。原调用 `load_skill({ skillId })` 仍返回 `id`、`name`、`description`、完整的 `instruction`。长方法可分两次读取。
 
-**作用域（强约束）**：只能加载 agent 的**有效 Skill 集**（自选 `agent.skillIds` ∪ 公共池 `is_global_default`，见 spec 13 `resolveEffectiveSkills`）；集合之外的 id 一律拒绝（防模型传任意 id 越权读其它 Skill）。缺失 / 已停用返回 error。
+1. `load_skill({ skillId, section: "index" })` 返回同样的元数据，`instruction` 为首个 Markdown 二级标题之前的导言，最多 1,024 个 Unicode 码点。检查 `introTruncated` 判断导言是否完整。`sections` 最多包含前 32 项，每项含 `heading` 和 `section`。标题预览至多 80 个码点，超长以省略号结尾。`omittedSections` 给出未列出的小节数。无二级标题时目录为空。需要全文时省略 `section`。
+2. `load_skill({ skillId, section: sections[i].section })` 原样传回目录标识，`instruction` 仅包含该节原文，保留标题、子标题、换行符，遇下一个一级或二级标题结束。只识别行首至多 3 个空格的 ATX 标题，跳过反引号或波浪号围栏代码中的标题。重名小节以目录顺序区分。
+
+两种分节调用均回显 `section`。小节标识绑定 Skill ID、更新时间和正文。未知、跨 Skill 或已失效标识返回错误，必须重新读取目录。该工具只解析已存入库中的文本，不读取引用路径或发起网络请求。
+
+**作用域（强约束）**。每次请求都重新读取 agent 的有效 Skill 集（自选 `agent.skillIds` ∪ 公共池 `is_global_default`，见 spec 13 `resolveEffectiveSkills`）。拒绝读取集合之外、缺失或已停用的 Skill。目录标识本身不授予权限。
 
 **装备**：不由用户勾选——agent 选了 Skill 时**自动可用**（custom 走 toolRegistry，codex 走 MCP bridge）。claude-code 不用本工具，改用 SDK 原生 `Skill`（见 spec 13/05）。
 

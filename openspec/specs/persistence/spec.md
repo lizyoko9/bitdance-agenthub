@@ -53,3 +53,16 @@ Global API settings MUST be stored in the single-row `app_settings` table and SH
 - **WHEN** the settings API receives `deployment_publish_enabled`, `deployment_publish_dir`, or `deployment_public_base_url`
 - **THEN** it normalizes empty strings to null
 - **AND** stores the values in the single `app_settings` row.
+
+### Requirement: Dispatch attempts and review checkpoints SHALL survive a restart
+
+Local SQLite MUST record attempt identities, outcomes and review state, scoped to a conversation. Only a validated pending initial plan with explicit user action MAY resume after process loss.
+
+#### Scenario: An earlier attempt finishes late
+- **WHEN** a newer attempt exists for the same task
+- **THEN** the earlier result cannot settle the new attempt.
+
+#### Scenario: Approval is interrupted
+- **WHEN** a first-round plan awaiting review is reloaded
+- **THEN** its original context is checked and stale or already resolved approvals cannot authorize execution
+- **AND** the Hub does not silently reissue a tool call or model request.

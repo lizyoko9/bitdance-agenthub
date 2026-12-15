@@ -66,3 +66,11 @@ For marked records inputTokens MUST be treated as the total prompt including cac
 - **WHEN** the UI or API aggregates both kinds of records
 - **THEN** each record is normalized by its own marker and total equals normalized prompt plus output
 - **AND** by-agent/model groups agree with the aggregate rather than depending on current provider settings.
+
+### Requirement: Dispatch cards SHALL retain task explanations
+
+The existing plan card MUST display available failure or blocking explanations and attempt context using bounded text.
+
+#### Scenario: A dependency fails
+- **WHEN** a task is skipped because an upstream task failed
+- **THEN** its reason stays with the task and a new attempt clears stale failure text.

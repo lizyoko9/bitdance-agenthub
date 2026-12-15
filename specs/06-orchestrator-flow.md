@@ -58,7 +58,7 @@ Orchestrator 是「特殊 Agent」（详见 Spec 01）：
 │ ─────────────────────────────────────────────────────────── │
 │ 输入：plan.tasks                                            │
 │ 行为：按 dependsOn 做 DAG 拓扑                              │
-│       同一波次无依赖任务并行，但受全局并发上限约束         │
+│       依赖满足后即调度，受写入互斥与并发上限约束         │
 │       每个子任务：                                          │
 │         等待进程级全局子任务信号量槽位                     │
 │         dispatch.start                                      │
@@ -255,7 +255,7 @@ const planTasksTool: ToolDef = {
 
 ## 子任务并发上限
 
-Orchestrator 子任务执行使用 AgentRunner 模块级全局信号量，默认 `MAX_CONCURRENT_SUB_AGENT_RUNS = 4`。
+Orchestrator 子任务执行使用 跨路由共享的进程级信号量，默认 `MAX_CONCURRENT_SUB_AGENT_RUNS = 4`。
 
 语义：
 - 上限是当前 Node 进程内全局共享，不按 conversation 分桶；这样更接近 provider API key 的限流粒度。
@@ -416,24 +416,19 @@ PLAN → EXECUTE → (有失败/冲突 且未达上限?) → REPLAN(补救) → 
 
 ---
 
-## 代码冲突检测（并发写）
+## 并行任务的工作区和写入保护
 
-同一会话的所有子 Agent 共享**唯一** workspace（`agent-runner.ts` 按 conversationId 取）。同波次并行的子任务若写了**同一文件**，文件系统层面是后写覆盖先写——artifact 不受影响（独立 id + 版本链），但 workspace 文件会丢改动。
+- 有并行机会、配置不可变镜像、使用本地项目与自动写入、具备隔离编辑权限且工具受支持的内置 Custom 写任务，可分别使用禁网副本。重试沿用同一副本，验证命令也在副本执行。启动失败立即停止该任务。成功后按原项目基线核对增量，拒绝冲突、删除及不支持的文件类型。
+- 合入前以最终封存的差异核对报告中的改动、明确目标与必需项目产物。目标已还原、只留下无关日志时不能据此通过。多文件落盘中途出错可能进入 `recovery_required`，需先检查工作区。
+- 其他写任务先按真实项目路径取得互斥访问，再申请执行槽位。同一或包含关系的项目会排队，含 SDK、宿主 Bash 和监督命令。带 `deploy_workspace`、`deploy_artifact` 等副本白名单外工具的写任务也走互斥。无写入能力且没有监督命令的普通 Custom 任务可并行。
+- `ask_user` 等待期间释放并发槽，保留项目访问权。获得用户答复后需重新取得槽位，取消会清理等待。项目互斥覆盖同一服务进程内的调度子任务，外部编辑器和独立进程不参与。
+- 对已跟踪的 `fs_write` 记录，`detectOverlapConflicts` 仍按执行区间和依赖顺序检查并向汇总提供 `<file_conflicts>`。宿主 Bash 和 SDK 的写入依靠互斥协调。
 
-**策略：检测 + 上报，不自动合并。**
+## 进程中断与恢复
 
-- 每个子 run 经 `fs_write` 写文件时，记录 `(runId, 文件绝对路径, 内容 hash)`（`src/server/dispatch-file-writes.ts`）。
-- 一波并行子任务结束后，`executeDag` 检测是否有 ≥2 个子 run 写了同一文件且**内容不同**（hash 不同；内容相同不算冲突）。判定逻辑是纯函数 `detectWaveConflicts`。
-- 命中的冲突注入 Stage 3 聚合 prompt 的 `<file_conflicts>` 块，由 Orchestrator 在总结消息里向用户说明（哪个文件、涉及哪些任务、当前保留的是最后写入版本、建议串行重做或人工合并）。
+读取会话待审计划时，若确认原服务进程已退出，Hub 核对父运行、会话、原始请求、最近用户消息、项目目录身份、成员及权限、计划和修订。只有仍待审的首轮计划可换新审批 ID 重新显示。用户批准才启动任务，修订会重新规划并再次待审，拒绝则结束。旧审批和重复响应无效。
 
-**为什么不自动合并**：LLM 产物的语义合并不可靠，`<<<<<<<` 三方合并标记对生成代码意义不大；且 local 模式 workspace 可能是用户真实的 git 仓库，介入其合并有风险。把决策权交回 Orchestrator / 用户更稳妥。
-
-**已知盲区**（当前不检测，按设计取舍）：
-- `bash` 工具写文件（`echo >`、构建脚本等）不经过 `fs_write`，不被记录。
-- SDK adapter（`ClaudeCodeAdapter` / `CodexAdapter`）子 Agent 用各自 SDK 的写盘工具，绕过我们的 `fs_write`（同「sandbox 配额对 CC SDK 失效」的根因）。
-- 跨波次（有 `dependsOn`）的覆盖不算冲突——依赖即顺序，是预期的串行覆盖。
-
-全覆盖需要波次前后对 workspace 做文件快照 diff，但快照无法把变更归属到并发的具体子 run，当前不做。
+执行中断、补救轮失联或上下文不符时记录中断。不会自动重发请求、命令或沿用旧工具授权。执行尝试和审批记录见 Spec 08。
 
 ---
 
@@ -509,4 +504,4 @@ Rejection resolves the pending review with `approved=false`, launches no child r
 
 每次 dispatch 使用链接父信号的独立取消域；异常拒绝或父中止停止新 admission，取消自有等待/运行任务，等待已启动工作真实结束后退出。每个 task 的终态事件只发布一次；子 run（含重试）的 ID 在创建时即纳入所有权，finally 清理本 dispatch 的 evidence/listener，不清别的 dispatch。取消是合作式，不能把未结束的 Promise 宣称为已停止。
 
-写冲突按实际取得 semaphore 到任务结束的执行区间检测，使用递增顺序而非毫秒相等判断。只有区间重叠且无传递依赖关系的任务，写同路径不同内容时构成并发冲突；跨旧波次的 B/C 也覆盖，严格依赖 A/C 的覆盖、同内容写入、非重叠写入不报冲突。收集冲突后再清理写记录；Bash/SDK 绕过 fs_write 的写入仍是已知盲区。
+写冲突按实际取得 semaphore 到任务结束的执行区间检测，使用递增顺序而非毫秒相等判断。只有区间重叠且无传递依赖关系的任务，写同路径不同内容时构成并发冲突；跨旧波次的 B/C 也覆盖，严格依赖 A/C 的覆盖、同内容写入、非重叠写入不报冲突。收集冲突后再清理写记录；宿主 Bash 和 SDK 的并发写保护见上文。

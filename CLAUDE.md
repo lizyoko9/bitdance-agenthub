@@ -68,6 +68,8 @@ L1 Persistence（Drizzle + SQLite + workspace 文件系统）
 
 修改任一实体的字段时，**必须同步更新 spec 文档**。
 
+群聊调度在父 AgentRun 下保存 `dispatch_attempts`（各轮子任务的执行尝试）和 `dispatch_reviews`（审批快照）。重启后，仅在重新核验并经用户确认后才能恢复首轮待审计划。详见 `specs/06-orchestrator-flow.md` 和 `specs/08-db-schema.md`。
+
 ### 3.3 统一流式事件（详见 `specs/02-stream-events.md`）
 
 整个系统通过一套 `StreamEvent` 类型粘合：

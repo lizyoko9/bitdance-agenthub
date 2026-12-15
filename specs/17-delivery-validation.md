@@ -32,7 +32,7 @@ Hub 使用现有纯函数语法执行辅助检查。空集合上的逐项断言�
 
 ### 来源事实与集合核对
 
-校验子 Agent 在同一次响应的内部 JSON 中先提取事实 `facts`、约束 `constraints` 和交付目标 `deliverables`，再生成 `rules`。提取结果仅供本次辅助检查使用，不给交付文件增加字段，也不进入长期记忆或正式规则库。只含 `rules` 的旧响应仍可使用。
+校验子 Agent 在同一次响应的内部 JSON 中提取事实 `facts` 和约束 `constraints`，再生成 `rules`。交付目标 `deliverables` 可留空，由 Hub 在已绑定的目标内定位。提取结果仅供本次辅助检查使用，不给交付文件增加字段，也不进入长期记忆或正式规则库。只含 `rules` 的旧响应仍可使用。
 
 例如用户请 Agent 根据说明生成 `data.json`。来源第 1 行为「2 records: api offset 3. cdn offset 0.」，第 2 行为「data.json services contain name, offset. Each name must be unique.」。Hub 预先把 `file1` 绑定到 `data.json`。校验子 Agent 可以返回如下内容。
 
@@ -45,19 +45,21 @@ Hub 使用现有纯函数语法执行辅助检查。空集合上的逐项断言�
   "constraints": [
     {"id":"c1","requirementId":"line2","quote":"data.json services contain name, offset. Each name must be unique."}
   ],
-  "deliverables": [{"input":"file1","requirementId":"line2"}],
+  "deliverables": [],
   "rules": [
-    {"id":"r1","title":"服务名唯一","kind":"unique_by","requirementId":"line2","constraintId":"c1","input":"file1","collection":"services","key":"name"},
-    {"id":"r2","title":"服务偏移量","kind":"match_facts","requirementId":"line2","constraintId":"c1","input":"file1","collection":"services","key":"name","factIds":["f1","f2"]}
+    {"kind":"unique_by","collection":"services","key":"name"},
+    {"kind":"match_facts","collection":"services","key":"name"}
   ]
 }
 ```
 
-Hub 对照原行逐字定位记录，检查键、字段映射和标量值，拒绝从不同记录拼接事实。未能核实或没有使用的提取项标为未验证。来源没有明确总数时，已知记录的矛盾仍可报错，不能据此断言覆盖了整个集合。匹配器支持明确的键值记录、字段名及括号内别名，复杂叙述可能无法识别。
+简式集合规则只在辅助检查中使用。Hub 为缺少编号和标题的规则生成本轮标识与默认标题。上例通过唯一匹配的约束 `c1` 绑定第 2 行与 `file1`，第二条检查使用全部事实。规则明确提供的别名、约束等信息仍须核实。匹配不到来源或存在多个候选时保留未验证。完成绑定后仍用原有严格结构检查和有界执行器，正式规则语法不变。
+
+Hub 对照原行逐字定位记录，检查键、字段映射和标量值，拒绝从不同记录拼接事实。旧响应引用整行时，仅在该行明确给出总数且每条记录都能按键和字段唯一定位时拆分。若规则引用了事实行却漏填约束编号，只能绑定唯一匹配的字段定义。未能核实或没有使用的提取项标为未验证。来源没有明确总数时，已知记录的矛盾仍可报错，不能据此断言覆盖了整个集合。匹配器支持明确的键值记录、字段名及括号内别名，复杂叙述可能无法识别。
 
 - `unique_by` 要求特定键在顶层 JSON 数组内唯一。键可为非空字符串或安全整数。
 - `match_facts` 按键匹配来源中的记录，忽略行顺序，数值与字符串分开比较。
-- `match_collection` 通过 `otherInput` 引用另一份目标。双 JSON 用 `otherCollection` 选择第二个数组并按同名键比较 `value` 字段。Markdown 用 `heading` 指定明确要求的小节，支持键值行、列表与表格。只有原文明确要求时才核对 `signed` 符号或按 `nonzero` 忽略零项。章节重复、数值含义不明或只有叙述性文字时保留未验证。
+- `match_collection` 增加 `value` 表示比对字段。双 JSON 还需 `otherCollection` 指定第二个数组。比对 Markdown 时，从同一条来源约束中定位小节、正负号要求与非零筛选，支持键值行、列表与表格。旧响应将 Markdown 别名写入 `input` 时，仅在唯一确认两个文件角色后纠正方向。冗余的 `factIds` 必须覆盖所有事实且逐项核实通过。章节重复、数值含义不明或只有叙述性文字时保留未验证。
 
 每份响应最多 32 条事实、32 条约束、8 个受控目标、32 条新旧规则。草案仍受 64 KiB 及结构限制，检查共用 10,000 步执行额度。仅允许读取现有快照，不接受模型提供的新路径、代码或正则。
 
