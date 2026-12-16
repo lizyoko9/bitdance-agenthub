@@ -20,6 +20,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { editAndResendMessage, regenerateLastResponse, toggleMessagePin, withdrawMessage } from '@/lib/api'
+import type { ExecutionParts, ToggleExecution } from '@/lib/execution-fold'
 import { cn } from '@/lib/utils'
 import type { MessageRow } from '@/db/schema'
 import { PIN_LIMIT_PER_CONVERSATION } from '@/shared/constants'
@@ -36,9 +37,11 @@ export type InlineMessageEdit = { draft: string; submitting: boolean }
 type EditUpdater = (current: InlineMessageEdit | null) => InlineMessageEdit | null
 
 function MessageItemImpl({
-  message, edit, onEditChange,
+  message, edit, onEditChange, executions, onToggleExecution,
 }: {
   message: MessageRow
+  executions?: ExecutionParts
+  onToggleExecution: ToggleExecution
   edit: InlineMessageEdit | null
   onEditChange: (messageId: string, update: EditUpdater) => void
 }) {
@@ -273,7 +276,8 @@ function MessageItemImpl({
                 </div>
               )}
 
-              <PartList parts={message.parts} conversationId={message.conversationId} agentMessage={message.role === 'agent'} />
+              <PartList parts={message.parts} conversationId={message.conversationId} agentMessage={message.role === 'agent'}
+                streaming={message.status === 'streaming'} executions={executions} onToggleExecution={onToggleExecution} />
               {dispatch && (
                 <div className="mt-3">
                   <DispatchPlanCard conversationId={message.conversationId} dispatch={dispatch} />

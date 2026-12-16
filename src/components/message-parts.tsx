@@ -2,7 +2,7 @@
 
 import { Check, ChevronDown, ChevronRight, Copy, Download, ExternalLink, FileText, FolderGit2, Image as ImageIcon, Layers, Loader2, Package, Presentation, Rocket, Sparkles, Terminal, XCircle } from 'lucide-react'
 import type { KeyboardEvent, MouseEvent, ReactNode } from 'react'
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 
 import { Card, CardContent } from '@/components/ui/card'
 import { AttachmentChip } from '@/components/attachment-chip'
@@ -11,6 +11,7 @@ import { CodeBlock } from '@/components/code-block'
 import { Markdown } from '@/components/markdown'
 import { artifactPreviewPath } from '@/lib/artifact-preview'
 import { deployConversationArtifact, fetchArtifact } from '@/lib/api'
+import { indexTools, type ExecutionGroup, type ExecutionParts, type ToggleExecution } from '@/lib/execution-fold'
 import { getToolDisplayName, isBashToolName } from '@/lib/tool-display'
 import { cn } from '@/lib/utils'
 import { BASIC_FILE_STATUSES, summarizeFileDeliveryAdvisory, type FileDeliveryAdvisory } from '@/shared/file-delivery-check'
@@ -19,84 +20,63 @@ import { useAppStore } from '@/stores/app-store'
 
 // ─── PartList: 调度入口 ─────────────────────────────────
 export function PartList({
-  parts,
-  conversationId,
-  agentMessage = false,
+  parts, conversationId, agentMessage = false, streaming = false, executions, onToggleExecution,
 }: {
   parts: MessagePart[]
   conversationId: string
   agentMessage?: boolean
+  streaming?: boolean
+  executions?: ExecutionParts
+  onToggleExecution?: ToggleExecution
 }) {
-  // 把 tool_result 按 callId 提前到对应 tool_use 的状态里
-  const resultByCallId = new Map<string, { result: unknown; isError: boolean }>()
-  for (const p of parts) {
-    if (p.type === 'tool_result') {
-      resultByCallId.set(p.callId, { result: p.result, isError: p.isError })
-    }
-  }
-
-  // 把 parts 重新折叠：连续的 tool_use 合并为一个 cluster；tool_result 跳过（已合到 tool_use）
-  type ClusterItem =
-    | { kind: 'part'; part: MessagePart; index: number }
-    | { kind: 'cluster'; tools: Array<{ part: Extract<MessagePart, { type: 'tool_use' }>; index: number }> }
-  const clusters: ClusterItem[] = []
-  let currentCluster: Extract<ClusterItem, { kind: 'cluster' }> | null = null
-  parts.forEach((p, i) => {
-    if (p.type === 'tool_result') return // 已合并到 tool_use 内
-    if (p.type === 'tool_use') {
-      if (!currentCluster) {
-        currentCluster = { kind: 'cluster', tools: [] }
-        clusters.push(currentCluster)
-      }
-      currentCluster.tools.push({ part: p, index: i })
-    } else {
-      currentCluster = null
-      clusters.push({ kind: 'part', part: p, index: i })
-    }
-  })
-
+  const { calls, results } = indexTools(parts)
   return (
     <div className="space-y-2">
-      {clusters.map((c, i) => {
-        if (c.kind === 'part') {
-          // AgentRunner 会在末尾附加单独的错误段。只解释这一种完整回执，保留原始文本。
-          if (agentMessage && c.index === parts.length - 1 && c.part.type === 'text') {
-            const match = /^\[失败\] iteration_limit: Custom agent reached its (\d+)-turn limit while still requesting tools \(turn \1\/\1\)$/.exec(c.part.content)
-            if (match) {
-              return (
-                <div key={c.index} className="space-y-1 text-sm">
-                  <p className="font-medium text-destructive">本次执行已达到 {match[1]} 轮上限</p>
-                  <p>最后一轮仍在调用工具，模型还没有确认完成。已执行的操作可能已生效。</p>
-                  <details className="text-xs text-muted-foreground">
-                    <summary className="cursor-pointer">技术详情</summary>
-                    <code className="block pt-1 wrap-anywhere">{c.part.content}</code>
-                  </details>
-                </div>
-              )
-            }
-          }
-          return <PartRenderer key={`p-${c.index}`} part={c.part} conversationId={conversationId} />
-        }
-        // tool cluster
-        if (c.tools.length === 1) {
-          // 单个工具：保持原样不折叠
-          const t = c.tools[0]
+      {parts.map((part, index) => {
+        if (part.type === 'tool_result') {
+          if (calls.has(part.callId) || !part.isError) return null
+          // Policy may reject an operation before tool.call is published.
           return (
-            <ToolUsePart
-              key={`tool-${t.index}`}
-              toolName={t.part.toolName}
-              args={t.part.args}
-              callId={t.part.callId}
-              completion={resultByCallId.get(t.part.callId)}
-            />
+            <details key={index} className="text-xs text-destructive">
+              <summary className="cursor-pointer">工具未执行成功</summary>
+              <pre className="mt-1 whitespace-pre-wrap wrap-anywhere">{formatToolValue(part.result)}</pre>
+            </details>
           )
         }
+        const group = executions?.get(index)
+        if (group === null) return null
+        // AgentRunner 会在末尾附加单独的错误段。只解释这一种完整回执，保留原始文本。
+        if (agentMessage && index === parts.length - 1 && part.type === 'text') {
+          const match = /^\[失败\] iteration_limit: Custom agent reached its (\d+)-turn limit while still requesting tools \(turn \1\/\1\)$/.exec(part.content)
+          if (match) {
+            return (
+              <div key={index} className="space-y-1 text-sm">
+                <p className="font-medium text-destructive">本次执行已达到 {match[1]} 轮上限</p>
+                <p>最后一轮仍在调用工具，模型还没有确认完成。已执行的操作可能已生效。</p>
+                <details className="text-xs text-muted-foreground">
+                  <summary className="cursor-pointer">技术详情</summary>
+                  <code className="block pt-1 wrap-anywhere">{part.content}</code>
+                </details>
+              </div>
+            )
+          }
+        }
+        let content: ReactNode = null
+        if (!group || group.expanded) {
+          if (part.type === 'tool_use') {
+            content = <ToolUsePart toolName={part.toolName} args={part.args} callId={part.callId}
+              completion={results.get(part.callId)} streaming={streaming} />
+          } else if (part.type === 'thinking' && group?.members.length === 1) {
+            content = <p className="whitespace-pre-wrap wrap-anywhere px-1 text-xs leading-relaxed text-muted-foreground">{part.content}</p>
+          } else {
+            content = <PartRenderer part={part} conversationId={conversationId} />
+          }
+        }
         return (
-          <ToolCluster
-            key={`cluster-${i}`}
-            tools={c.tools}
-            resultByCallId={resultByCallId}
-          />
+          <Fragment key={index}>
+            {group && onToggleExecution && <ExecutionToggle group={group} onToggle={onToggleExecution} />}
+            {content}
+          </Fragment>
         )
       })}
     </div>
@@ -429,7 +409,9 @@ function ToolUsePart({
   args,
   callId,
   completion,
+  streaming,
 }: {
+  streaming: boolean
   toolName: string
   args: unknown
   callId: string
@@ -447,25 +429,28 @@ function ToolUsePart({
           : null)
       : null
 
-  const state: 'running' | 'success' | 'error' = !completion
-    ? 'running'
+  const state = !completion
+    ? streaming ? 'running' : 'missing'
     : completion.isError
       ? 'error'
       : 'success'
 
   const styles = {
+    missing: 'border-border bg-muted/40',
     running: 'border-amber-200 bg-amber-50/50 dark:border-amber-900/50 dark:bg-amber-950/20',
     success: 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-900/50 dark:bg-emerald-950/20',
     error: 'border-red-200 bg-red-50/50 dark:border-red-900/50 dark:bg-red-950/20',
   }[state]
 
   const iconColor = {
+    missing: 'text-muted-foreground',
     running: 'text-amber-600 dark:text-amber-400',
     success: 'text-emerald-600 dark:text-emerald-400',
     error: 'text-red-600 dark:text-red-400',
   }[state]
 
   const label = {
+    missing: '未收到结果',
     running: '调用中',
     success: '已完成',
     error: '失败',
@@ -715,134 +700,32 @@ function formatToolValue(value: unknown): string {
   return json ?? String(value)
 }
 
-// ─── 连续 tool_use 折叠 cluster ────────────────────────
-function ToolCluster({
-  tools,
-  resultByCallId,
-}: {
-  tools: Array<{ part: Extract<MessagePart, { type: 'tool_use' }>; index: number }>
-  resultByCallId: Map<string, { result: unknown; isError: boolean }>
-}) {
-  const [expanded, setExpanded] = useState(false)
-
-  // 按状态分别统计工具名，避免“创建产物×5”把成功/失败混在一起。
-  const successCounts = new Map<string, number>()
-  const errorCounts = new Map<string, number>()
-  const runningCounts = new Map<string, number>()
-  let runningCount = 0
-  let errorCount = 0
-  let successCount = 0
-  for (const t of tools) {
-    const displayName = getToolDisplayName(t.part.toolName)
-    const c = resultByCallId.get(t.part.callId)
-    if (!c) {
-      runningCount++
-      runningCounts.set(displayName, (runningCounts.get(displayName) ?? 0) + 1)
-    } else if (c.isError) {
-      errorCount++
-      errorCounts.set(displayName, (errorCounts.get(displayName) ?? 0) + 1)
-    } else {
-      successCount++
-      successCounts.set(displayName, (successCounts.get(displayName) ?? 0) + 1)
-    }
-  }
-  const successDistribution = formatToolDistribution(successCounts)
-  const errorDistribution = formatToolDistribution(errorCounts)
-  const runningDistribution = formatToolDistribution(runningCounts)
-
-  const overallState: 'running' | 'success' | 'error' =
-    runningCount > 0 ? 'running' : errorCount > 0 ? 'error' : 'success'
-
-  const styles = {
-    running: 'border-amber-200 bg-amber-50/40 dark:border-amber-900/40 dark:bg-amber-950/10',
-    success: 'border-emerald-200 bg-emerald-50/40 dark:border-emerald-900/40 dark:bg-emerald-950/10',
-    error: 'border-red-200 bg-red-50/40 dark:border-red-900/40 dark:bg-red-950/10',
-  }[overallState]
-
+function ExecutionToggle({ group, onToggle }: { group: ExecutionGroup; onToggle: ToggleExecution }) {
+  const { expanded, total, failed, current, thinking, missing } = group
+  const activity = current ? '正在' + getToolDisplayName(current)
+    : group.waiting ? '等待回复' : thinking ? '正在思考' : null
   return (
-    <Card className={cn('w-full py-0', styles)}>
-      <CardContent className="space-y-1 px-3 py-1.5">
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="flex w-full items-center gap-2 text-left text-xs"
-        >
-          <ChevronDown
-            className={cn('size-3.5 shrink-0 transition-transform', !expanded && '-rotate-90')}
-          />
-          {overallState === 'running' && (
-            <Loader2 className="size-3.5 shrink-0 animate-spin text-amber-600 dark:text-amber-400" />
-          )}
-          {overallState === 'success' && (
-            <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-          )}
-          {overallState === 'error' && (
-            <XCircle className="size-3.5 shrink-0 text-red-600 dark:text-red-400" />
-          )}
-          <span className="font-medium">工具调用 × {tools.length}</span>
-          <span className="text-muted-foreground">·</span>
-          <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
-            {successDistribution && (
-              <>
-                <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                  成功 {successCount}
-                </span>
-                <span className="font-mono">：{successDistribution}</span>
-              </>
-            )}
-            {errorDistribution && (
-              <>
-                {successDistribution && <span> · </span>}
-                <span className="font-medium text-red-700 dark:text-red-400">
-                  失败 {errorCount}
-                </span>
-                <span className="font-mono">：{errorDistribution}</span>
-              </>
-            )}
-            {runningDistribution && (
-              <>
-                {(successDistribution || errorDistribution) && <span> · </span>}
-                <span className="font-medium text-amber-700 dark:text-amber-400">
-                  进行中 {runningCount}
-                </span>
-                <span className="font-mono">：{runningDistribution}</span>
-              </>
-            )}
-          </span>
-          {runningCount > 0 && (
-            <span className="ml-auto shrink-0 text-[10px] text-amber-600 dark:text-amber-400">
-              {runningCount} 进行中
-            </span>
-          )}
-          {errorCount > 0 && runningCount === 0 && (
-            <span className="ml-auto shrink-0 text-[10px] text-red-600 dark:text-red-400">
-              {errorCount} 失败
-            </span>
-          )}
-        </button>
-
-        {expanded && (
-          <div className="space-y-1.5 pl-5 pt-1">
-            {tools.map((t) => (
-              <ToolUsePart
-                key={t.index}
-                toolName={t.part.toolName}
-                args={t.part.args}
-                callId={t.part.callId}
-                completion={resultByCallId.get(t.part.callId)}
-              />
-            ))}
-          </div>
-        )}
-      </CardContent>
-    </Card>
+    <button
+      type="button"
+      data-testid="execution-toggle"
+      aria-expanded={expanded}
+      title={expanded ? '收起执行过程' : '展开执行过程'}
+      onClick={() => onToggle(group)}
+      className="flex w-full min-w-0 items-center gap-2 rounded-md px-1 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50"
+    >
+      <ChevronRight className={cn('size-3.5 shrink-0 transition-transform', expanded && 'rotate-90')} />
+      {activity ? <Loader2 className="size-3.5 shrink-0 animate-spin text-primary" />
+        : failed ? <XCircle className="size-3.5 shrink-0 text-destructive" />
+        : missing ? <Terminal className="size-3.5 shrink-0" />
+        : <Check className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />}
+      <span className="shrink-0 font-medium tabular-nums">
+        {total ? (activity || missing ? '' : '已执行 ') + total + ' 项操作' : activity ?? '思考过程'}
+      </span>
+      {failed > 0 && <span className="shrink-0 font-medium text-destructive">· {failed} 项失败</span>}
+      {missing > 0 && <span className="shrink-0">· {missing} 项无结果</span>}
+      {activity && total > 0 && <span className="truncate">· {activity}</span>}
+    </button>
   )
-}
-
-function formatToolDistribution(counts: Map<string, number>): string {
-  return Array.from(counts.entries())
-    .map(([name, n]) => (n > 1 ? `${name}×${n}` : name))
-    .join(' · ')
 }
 
 // ─── ArtifactRef ───────────────────────────────────────

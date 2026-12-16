@@ -1,10 +1,12 @@
 'use client'
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 
 import { MessageItem, type InlineMessageEdit } from '@/components/message-item'
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { projectExecutions, setExecutionOpen, type ToggleExecution } from '@/lib/execution-fold'
 import { fetchMessageHistory } from '@/lib/message-history'
 import { useAppStore, useMessagesForConversation } from '@/stores/app-store'
 import { finishMessageJump, useMessageJumpStore, type MessageJump } from '@/stores/message-jump-store'
@@ -13,7 +15,6 @@ const ESTIMATED_ROW_HEIGHT = 96
 const OVERSCAN_PX = 480
 const CONTINUATION_HEIGHT = 40
 const STICKY_BOTTOM_THRESHOLD_PX = 120
-const EMPTY_IDS: string[] = []
 
 type HistoryQuery = NonNullable<Parameters<typeof fetchMessageHistory>[1]>
 type PageMode = 'replace' | 'older' | 'newer'
@@ -47,13 +48,20 @@ export function MessageList({ conversationId }: { conversationId: string }) {
 
 function ConversationMessages({ conversationId }: { conversationId: string }) {
   const messages = useMessagesForConversation(conversationId)
-  const ids = useAppStore((s) => s.messageIdsByConv[conversationId]) ?? EMPTY_IDS
+  const planIds = useAppStore(useShallow(s => Object.values(s.dispatchesByRunId).map(plan => plan.messageId)))
   const history = useAppStore((s) => s.messageHistoryByConv[conversationId])
   const setHistoryPage = useAppStore((s) => s.setMessageHistoryPage)
   const requestedJump = useMessageJumpStore((s) =>
     s.target?.conversationId === conversationId ? s.target : null,
   )
   const [activeJump, setActiveJump] = useState<MessageJump | null>(null)
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+  // Group before virtualizing. Paging, jump lookup and new-message detection still use the full history.
+  const { rows, byMessage, hiddenBy, openedByJump } = useMemo(() =>
+    projectExecutions(messages, new Set(planIds), expanded, activeJump?.messageId),
+  [messages, planIds, expanded, activeJump])
+  const visibleIds = useShallow((items: typeof rows) => items.map(row => row.id))
+  const ids = visibleIds(rows)
   const [edit, setEdit] = useState<{ messageId: string; value: InlineMessageEdit } | null>(null)
   const [busy, setBusy] = useState(false)
   const [failedLoad, setFailedLoad] = useState<HistoryLoad | null>(null)
@@ -64,10 +72,24 @@ function ConversationMessages({ conversationId }: { conversationId: string }) {
   const scrollTopRef = useRef(0)
   const visibleAnchor = useRef<ViewportAnchor | null>(null)
   const stickToBottom = useRef(true)
+  const checkTailAfterCollapse = useRef(false)
   const pendingTailScroll = useRef(false)
   const previousLastId = useRef<string | null>(null)
   const previousDetached = useRef(false)
   const positionedJump = useRef<MessageJump | null>(null)
+
+  const toggleExecution = useCallback<ToggleExecution>((group) => {
+    const element = viewportRef.current
+    const messageId = group.members[0].messageId
+    const row = document.getElementById(`message-${messageId}`)?.closest('[data-virtual-message-id]')
+    if (element && row) {
+      // Expanding a long group at the live tail should not scroll past the toggle.
+      visibleAnchor.current = { messageId, offset: row.getBoundingClientRect().top - element.getBoundingClientRect().top }
+      stickToBottom.current = false
+      checkTailAfterCollapse.current = group.expanded
+    }
+    setExpanded(previous => setExecutionOpen(previous, [group], !group.expanded))
+  }, [])
 
   const detached = Boolean(history?.newerCursor)
   const leadingHeight = history?.olderCursor ? CONTINUATION_HEIGHT : 0
@@ -189,7 +211,7 @@ function ConversationMessages({ conversationId }: { conversationId: string }) {
     const previous = previousLayout.current
     const previousTop = scrollTopRef.current
     const newUserMessage = !previousDetached.current && newestRole === 'user' && previousLastId.current !== null
-      && newestId !== previousLastId.current && layout.indices.has(previousLastId.current)
+      && newestId !== previousLastId.current && (layout.indices.has(previousLastId.current) || hiddenBy.has(previousLastId.current))
     previousLayout.current = layout
     previousLastId.current = newestId
     previousDetached.current = detached
@@ -210,7 +232,7 @@ function ConversationMessages({ conversationId }: { conversationId: string }) {
       element.scrollTop = element.scrollHeight
     } else if (visibleAnchor.current) {
       const anchor = visibleAnchor.current
-      const index = layout.indices.get(anchor.messageId)
+      const index = layout.indices.get(hiddenBy.get(anchor.messageId) ?? anchor.messageId)
       if (index === undefined) {
         visibleAnchor.current = null
       } else {
@@ -223,18 +245,28 @@ function ConversationMessages({ conversationId }: { conversationId: string }) {
         element.scrollTop = previousTop + layout.offsets[newIndex] - previous.offsets[oldIndex]
       }
     }
+    // Once the expanded rows have left the DOM, resume following only if the
+    // user is back at the live tail. Reading older history must stay anchored.
+    if (checkTailAfterCollapse.current) {
+      checkTailAfterCollapse.current = false
+      if (!detached && !activeJump && element.scrollHeight - element.scrollTop - element.clientHeight <= STICKY_BOTTOM_THRESHOLD_PX) {
+        stickToBottom.current = true
+        visibleAnchor.current = null
+      }
+    }
     syncViewport(element)
-  }, [activeJump, detached, layout, newestId, newestRole, syncViewport])
+  }, [activeJump, detached, hiddenBy, layout, newestId, newestRole, syncViewport])
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current
     if (!viewport || !activeJump || positionedJump.current !== activeJump) return
     const node = document.getElementById(`message-${activeJump.messageId}`)
     if (!node || !viewport.contains(node)) return
+    if (openedByJump.length) setExpanded(previous => setExecutionOpen(previous, openedByJump, true))
     useAppStore.getState().highlightMessage(activeJump.messageId)
     finishMessageJump(activeJump)
     setActiveJump(null)
-  }, [activeJump, layout, start, end])
+  }, [activeJump, layout, start, end, openedByJump])
 
   useEffect(() => {
     const element = viewportRef.current
@@ -308,9 +340,10 @@ function ConversationMessages({ conversationId }: { conversationId: string }) {
             </div>
           )}
           <div aria-hidden="true" style={{ height: layout.offsets[start] - leadingHeight }} />
-          {messages.slice(start, end).map((message) => (
+          {rows.slice(start, end).map((message) => (
             <div key={message.id} className="py-2" data-virtual-message-id={message.id}>
-              <MessageItem message={message} edit={edit?.messageId === message.id ? edit.value : null} onEditChange={updateEdit} />
+              <MessageItem message={message} edit={edit?.messageId === message.id ? edit.value : null}
+                onEditChange={updateEdit} executions={byMessage.get(message.id)} onToggleExecution={toggleExecution} />
             </div>
           ))}
           <div aria-hidden="true" style={{ height: layout.offsets[ids.length] - layout.offsets[end] }} />

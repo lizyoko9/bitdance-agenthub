@@ -4,9 +4,46 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { expect, it } from 'vitest'
 
+import { projectExecutions } from '@/lib/execution-fold'
 import { fileDeliveryAdvisoryMarkdown, type FileDeliveryAdvisory } from '@/shared/file-delivery-check'
+import type { MessagePart, MessageRecord } from '@/shared/types'
 
 import { PartList } from './message-parts'
+
+function renderExecution(parts: MessagePart[], streaming = false, reveal = false) {
+  const row: MessageRecord = {
+    id: 'step', conversationId: 'conv', role: 'agent', agentId: 'agent', parts,
+    status: streaming ? 'streaming' : 'complete', runId: 'run', parentMessageId: null,
+    mentionedAgentIds: [], createdAt: 0, usage: null,
+  }
+  const projection = projectExecutions([row], new Set(), new Set(), reveal ? row.id : undefined)
+  return renderToStaticMarkup(createElement(PartList, {
+    parts, streaming, agentMessage: true, conversationId: row.conversationId,
+    executions: projection.byMessage.get(row.id), onToggleExecution: () => {},
+  }))
+}
+
+it('hides the initial reasoning before any tool call and exposes it on demand', () => {
+  const thought: MessagePart = { type: 'thinking', content: '先检查目录结构' }
+  const html = renderExecution([thought], true)
+  expect(html).toContain('正在思考')
+  expect(html).not.toContain('先检查目录结构')
+  expect(html).not.toContain('项操作')
+  expect(renderExecution([thought], false, true)).toContain('先检查目录结构')
+})
+
+it('keeps missing tool results and unpaired rejections visible even after streaming stops', () => {
+  const parts: MessagePart[] = [
+    { type: 'thinking', content: '确认参数' },
+    { type: 'tool_use', callId: 'pending', toolName: 'bash', args: { command: 'pwd' } },
+    { type: 'tool_result', callId: 'rejected', result: '请求已撤销', isError: true },
+  ]
+  const html = renderExecution(parts)
+  expect(html).toContain('1 项无结果')
+  expect(html).not.toContain('已执行')
+  expect(html).toContain('请求已撤销')
+  expect(renderExecution(parts, false, true)).toContain('未收到结果')
+})
 
 it('explains the actual turn limit for terminal agent errors and keeps user examples verbatim', () => {
   const raw = '[失败] iteration_limit: Custom agent reached its 12-turn limit while still requesting tools (turn 12/12)'
