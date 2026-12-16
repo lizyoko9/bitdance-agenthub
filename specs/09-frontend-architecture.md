@@ -127,6 +127,8 @@ Web 聊天用 `GET /api/conversations/[id]/messages/history` 读取 50 条一页
 
 消息列表只挂载当前视口和缓冲区内的行，按实际高度更新占位区。加载旧页时保持原有可见消息位置。搜索、置顶、目录与引用统一按消息 ID 定位，目标挂载后再滚动高亮。
 
+`projectExecutions` 先在已加载的窗口中按同一会话、Agent 和 Run 的连续思考与工具调用分组，再计算可见行。正文、用户补充、计划审批、询问、附件和产物卡片保留在原位。展开状态由会话列表持有，流式追加和行离开视口时保留。定位到组内消息时先展开，再按原消息 ID 计算位置。折叠仅影响展示，历史分页和导出仍使用原始消息。
+
 ## 乐观更新：本地用户消息
 
 为减少「发完才看到」的延迟，用户发消息时先在 store 插一条临时消息：
@@ -231,6 +233,7 @@ app/page.tsx
     │   │   │   │   ├── <PartList>            ── 渲染 message.parts
     │   │   │   │   │   ├── <Markdown />      ── text part
     │   │   │   │   │   ├── <CodeBlock />     ── code part + fenced markdown code
+    │   │   │   │   │   ├── <ExecutionToggle /> ── 执行过程摘要与展开入口
     │   │   │   │   │   ├── <ToolUsePart />   ── 工具卡片（按 callId 合并 tool_use+tool_result）
     │   │   │   │   │   ├── <ThinkingPart />  ── 可折叠思考
     │   │   │   │   │   ├── <ArtifactRefPart /> ── 产物卡片，点击打开预览

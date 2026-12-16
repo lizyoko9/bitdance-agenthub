@@ -15,6 +15,14 @@ Message content MUST be an ordered `MessagePart[]`; rich content MUST not be hid
 - **THEN** the message stores `tool_use` and `tool_result` parts
 - **AND** the UI renders them as tool activity.
 
+#### Scenario: Consecutive tool calls and thinking in the Web conversation
+- **WHEN** an agent produces consecutive tool calls or thinking within the same run, including across message boundaries
+- **THEN** the Web UI groups them into one initially collapsed disclosure with the tool count, live activity and any failures
+- **AND** a standalone tool without thinking retains its card, and only tool calls count as operations
+- **AND** answers, artifacts, approvals, user messages and changes in agent or run remain separate
+- **AND** expanding reveals the original ordered parts with results paired within their own message
+- **AND** jumping to a grouped message expands the group before locating the original message.
+
 #### Scenario: A bash tool call contains a long command
 - **WHEN** a `tool_use` part has `toolName='bash'` and string `args.command`
 - **THEN** the UI renders the command in a dedicated copyable terminal-style block

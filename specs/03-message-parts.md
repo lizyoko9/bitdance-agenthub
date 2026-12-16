@@ -73,7 +73,7 @@ Agent 的主要文字输出。content 是 markdown 文本，前端用 `react-mar
 { type: 'thinking', content: string }
 ```
 
-模型的思考链 / reasoning content（DeepSeek `reasoning_content`、Anthropic extended thinking）。前端默认折叠（`ThinkingPart`，`message-parts.tsx:84-109`），dashed border + 浅灰底，点击展开。
+模型的思考链 / reasoning content（DeepSeek `reasoning_content`、Anthropic extended thinking）。Web 聊天默认收起思考内容。连续的思考与工具调用共用一个展开入口，单独的思考也能点开查看全文。
 
 **可增量**：`{ type: 'thinking.append', text }`。
 
@@ -102,7 +102,7 @@ Agent 的主要文字输出。content 是 markdown 文本，前端用 `react-mar
 
 **不增量**：工具执行完才有完整结果。
 
-**渲染合并**：前端 `PartList`（`message-parts.tsx:14-46`）按 callId 把 `tool_use` + `tool_result` 合并为同一张 `ToolUsePart` 卡片，显示「调用中 / 已完成 / 失败」三态 + 详情可展开。tool_result 自身不单独渲染。
+**渲染合并**。前端在每条消息内按 `callId` 配对 `tool_use` 和 `tool_result`。单次工具调用保留原卡片。连续调用或与思考相连时，Web 对话默认显示一行摘要，按调用次数计数，思考和回执不重复计数。摘要显示当前活动、失败数以及结束后仍缺少结果的调用。仅有失败回执时，仍单独保留可展开的错误说明。
 
 **失败兜底**：run 失败或中止时，AgentRunner 会为该 run 内没有配对 `tool_result` 的 `tool_use` 补一个 `isError=true` 的 `tool_result` 并发布事件；前端 `run.end` reducer 也会做同样的本地兜底，避免工具卡长期停在「调用中」。
 
