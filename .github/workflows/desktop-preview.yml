@@ -1,0 +1,103 @@
+name: Build Apple Silicon preview
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Attach the verified DMG to the matching unpublished draft
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Pin the application independently of the packaging tools and Pages.
+env:
+  SOURCE: 5332892dec66088774538888851e1a4389edf80d
+  DRAFT: desktop-5332892
+  DMG: AgentHub-0.1.0-arm64.dmg
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/desktop-preview
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.13.1
+      - name: Build clean application with Electron SQLite
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+          NEXT_TURBOPACK_EXPERIMENTAL_USE_SYSTEM_TLS_CERTS: '1'
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(node -p process.arch)" = arm64
+          npm install --global pnpm@10.29.3 --ignore-scripts
+          root=$(mktemp -d /private/tmp/ah.XXXXXX)
+          echo "ROOT=$root" >> "$GITHUB_ENV"
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE"
+          git -C source archive HEAD | tar -xf - -C "$root"
+          cd "$root"
+          pnpm install --frozen-lockfile --package-import-method=copy
+          test -x node_modules/electron/dist/Electron.app/Contents/MacOS/Electron || node node_modules/electron/install.js
+          pnpm build
+          node scripts/run-electron-node.mjs scripts/check-sqlite-binding.mjs
+          pnpm electron:prebuild
+          pnpm electron:tsc
+      - name: Package, sign locally and verify mounted DMG
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          cd "$ROOT"
+          tools="$GITHUB_WORKSPACE/scripts/desktop-preview"
+          shasum -a 256 -c "$tools/runtimes.sha256"
+          python3 "$tools/normalize-electron.py"
+          node "$tools/prepare-package.mjs"
+          node --check .next/standalone/server.js
+          cp "$tools/desktop-adhoc.json" .
+          pnpm exec electron-builder --mac dmg --arm64 --publish never --config desktop-adhoc.json
+          cd release-adhoc
+          app=mac-arm64/AgentHub.app
+          codesign --verify --deep --strict "$app"
+          hdiutil verify "$DMG"
+          python3 "$tools/verify-runtimes.py" "$app/Contents/Resources/app.asar.unpacked"
+          python3 "$tools/package-smoke.py" "$app"
+          shasum -a 256 "$DMG" | tee SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: apple-silicon
+          path: |
+            ${{ env.ROOT }}/release-adhoc/${{ env.DMG }}
+            ${{ env.ROOT }}/release-adhoc/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  stage:
+    if: inputs.stage && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: apple-silicon
+      - name: Verify and attach to the existing draft without overwriting assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(sha256sum "$DMG")" = "$(cat SHA256SUMS)"
+          gh release view "$DRAFT" --json isDraft,isPrerelease,targetCommitish,tagName |
+            jq -e '.isDraft and .isPrerelease and .targetCommitish == env.SOURCE and .tagName == env.DRAFT'
+          gh release upload "$DRAFT" "$DMG" SHA256SUMS

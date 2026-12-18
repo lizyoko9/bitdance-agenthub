@@ -1,0 +1,66 @@
+{
+  "appId": "com.agenthub.app",
+  "productName": "AgentHub",
+  "directories": {
+    "output": "release-adhoc",
+    "buildResources": "build"
+  },
+  "asar": true,
+  "asarUnpack": [
+    ".next/standalone/**"
+  ],
+  "files": [
+    "dist-electron/**",
+    "!node_modules/**",
+    ".next/standalone/server.js",
+    ".next/standalone/package.json",
+    ".next/standalone/node_modules/**",
+    ".next/standalone/.next/**",
+    ".next/standalone/public/**",
+    ".next/standalone/scripts/agenthub-codex-mcp.mjs",
+    "LICENSE",
+    "package.json"
+  ],
+  "npmRebuild": false,
+  "afterPack": "./scripts/electron-dmg.mjs",
+  "artifactBuildCompleted": "./scripts/electron-dmg.mjs",
+  "mac": {
+    "category": "public.app-category.developer-tools",
+    "target": [
+      {
+        "target": "dmg",
+        "arch": [
+          "arm64"
+        ]
+      }
+    ],
+    "hardenedRuntime": false,
+    "gatekeeperAssess": false,
+    "identity": "-",
+    "signIgnore": "/(claude|codex|rg|zsh)$"
+  },
+  "win": {
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true
+  },
+  "electronDist": "node_modules/electron/dist",
+  "extraResources": [
+    {
+      "from": "desktop-notices",
+      "to": "desktop-notices",
+      "filter": [
+        "**/*"
+      ]
+    }
+  ]
+}
