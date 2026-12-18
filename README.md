@@ -13,6 +13,12 @@
   <b>English</b> · <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
+<p align="center">
+  <a href="https://lizyoko9.github.io/bitdance-agenthub/"><b>Live demo</b></a> &nbsp; · &nbsp; <a href="https://github.com/lizyoko9/bitdance-agenthub/releases/tag/desktop-5332892"><b>Download desktop</b></a> &nbsp; · &nbsp; <a href="./demo/README.md"><b>Documentation</b></a>
+</p>
+
+Try three interactive, scripted scenarios without a key. The macOS Apple Silicon preview runs the full client locally with your own models and files.
+
 AgentHub is a local-first multi-agent workspace that turns AI collaboration into an IM-style experience.
 
 Instead of treating every agent run as an isolated terminal transcript, AgentHub organizes work around conversations: agents are contacts, a conversation is a workspace, files and artifacts are shared context, and the Orchestrator can split work across multiple agents.

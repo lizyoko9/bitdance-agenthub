@@ -1,0 +1,116 @@
+.result-card {
+  container-type: inline-size;
+  padding: clamp(14px, 1.6vw, 24px);
+  color: #202b47;
+  background: white;
+  border: 1px solid #e0e5ef;
+  border-radius: 16px;
+  box-shadow: 0 5px 22px #20396606;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.result-card h2 { font-size: 17px; font-weight: 650; line-height: 1.5; margin: 20px 0 14px; }
+.result-card .result-label, .result-card .result-title { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+.result-card .result-label svg { color: var(--brand); }
+.result-card .result-label small { margin-left: auto; color: var(--sub); font-weight: 400; font-size: 12px; }
+.result-card .result-hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 21px clamp(17px, 5cqi, 28px);
+  border-radius: 12px;
+  color: #fff;
+  background: linear-gradient(115deg, #172453, #354689 72%, #4353ac);
+}
+.result-hero::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(#fff6 1px, transparent 1.3px) 0 0 / 11px 11px;
+  mask-image: linear-gradient(105deg, transparent 25%, #0006 52%, transparent 76%);
+  z-index: -1;
+}
+.result-hero::after {
+  content: '';
+  position: absolute;
+  width: 128px;
+  height: 128px;
+  right: calc(clamp(17px, 5cqi, 28px) - 22px);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #ffffff0e, 0 0 0 20px #ffffff06, 0 0 0 42px #ffffff07;
+  z-index: -1;
+}
+.result-hero .result-title { color: #b4c8ff; font-size: 13px; letter-spacing: .2px; }
+.result-hero .result-title svg { color: #90eedc; }
+.result-hero h2 { font-size: clamp(18px, 5cqi, 22px); margin: 13px 0 2px; }
+.result-hero p { color: #c8d5ff; font-size: 12px; }
+.progress-circle { position: relative; display: grid; place-items: center; width: 84px; flex: none; aspect-ratio: 1; }
+.progress-circle strong { font-size: 21px; font-weight: 600; }
+.progress-circle svg { width: 100%; position: absolute; inset: 0; transform: rotate(-90deg); fill: none; stroke-width: 7; }
+.progress-circle circle { transition: stroke-dasharray .24s ease; }
+.result-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 18px 0 9px; }
+.result-controls button {
+  display: flex; align-items: center; gap: 4px; padding: 6px 11px;
+  border-radius: 7px; font-size: 13px; font-weight: 500; color: #5b6781;
+}
+.result-controls button:hover, .exercise-list li:hover { background-color: #f6f8fd; }
+.result-controls button[aria-pressed=true] { background-color: #eaf0ff; color: #294dc5; }
+.result-controls .favorites { margin-left: auto; }
+.exercise-list li { display: flex; align-items: center; border-bottom: 1px solid #edf0f6; }
+.exercise-list li:last-child { border: 0; }
+.exercise-list li > button:first-child {
+  display: flex; flex: 1; align-items: center; gap: 12px;
+  min-width: 0; text-align: left; padding: 11px 3px;
+}
+.exercise-box {
+  width: 17px; height: 17px; flex: none; display: grid; place-items: center;
+  border: 1.5px solid #bdc8da; border-radius: 50%; color: white;
+}
+.exercise-list button:hover .exercise-box { border-color: #17977d; }
+.exercise-list [aria-pressed=true] .exercise-box { background: #15967b; border-color: #15967b; }
+.exercise-list strong { display: block; font-size: 14px; font-weight: 550; }
+.exercise-list small { display: block; color: #6b7891; margin-top: 2px; font-size: 11px; }
+.exercise-level { flex: none; margin-left: auto; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 500; }
+.exercise-level[data-level=简单] { color: #067456; background: #e7f8f2; }
+.exercise-level[data-level=中等] { color: #9a5b04; background: #fff4df; }
+.exercise-level[data-level=困难] { color: #b84151; background: #fff0f1; }
+.star-toggle { display: grid; place-items: center; width: 35px; height: 38px; color: #95a2b9; }
+.star-toggle[aria-pressed=true], .star-toggle:hover { color: #e8a023; }
+.result-note { margin-top: 18px; color: #60708b; line-height: 1.7; }
+.result-card table { margin-top: 12px; width: 100%; font-size: 13px; }
+.result-card :is(td, th) { text-align: right; border-bottom: 1px solid var(--hairline); padding: 11px 4px; }
+.result-card :is(td, th):first-child { text-align: left; }
+.result-card th { color: #6b7891; font-size: 12px; font-weight: 500; }
+.receipt { background: #f6f8fc; padding: 12px 16px; border-radius: 10px; margin-top: 14px; }
+.receipt div { display: flex; justify-content: space-between; padding: 6px 0; }
+.receipt div:last-child { padding-top: 12px; margin-top: 7px; border-top: 1px dashed #ccd4df; font-size: 15px; font-weight: 650; }
+.receipt .extra-fee { color: #b83c4c; }
+.diff-block { border: 1px solid var(--hairline); margin: 20px 0; border-radius: 10px; overflow: hidden; }
+.diff-block > div, .diff-block > code { padding: 11px 14px; }
+.diff-block code { display: block; font-size: 13px; color: #ab3045; background: #fff0f2; overflow-wrap: anywhere; }
+.diff-block code + code { color: #036649; background: #e5faf1; }
+.result-card .result-label + h2 { margin-bottom: 8px; }
+.sales-total { padding: 17px 19px; background: #ecf7f4; color: #216958; border-radius: 11px; margin: 18px 0; }
+.sales-total strong { display: block; font-size: 28px; margin: 3px 0; letter-spacing: -.6px; color: #074d40; }
+.sales-bar { margin-top: 15px; }
+.sales-bar > div:first-child { display: flex; align-items: center; }
+.sales-bar strong { margin-left: auto; font-weight: 550; }
+.sales-bar strong + span { text-align: right; width: 65px; color: #63708a; }
+.sales-bar > div:last-child { margin-top: 7px; background: #eff2fa; height: 8px; border-radius: 4px; }
+.sales-bar > div:last-child span { display: block; height: 100%; border-radius: inherit; background: #168879; }
+.report-download { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 10px; margin-top: 24px; color: #fff; background: var(--brand); border-radius: 8px; font-weight: 550; }
+.report-download:hover { background: #2e4ed1; }
+@container (max-width: 335px) {
+  .result-controls button { font-size: 12px; padding: 7px; }
+  .result-controls { gap: 2px; }
+  .exercise-list li > button:first-child { gap: 8px; }
+  .exercise-list strong { font-size: 13px; }
+  .diff-block code { font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-circle circle { transition: none; }
+}

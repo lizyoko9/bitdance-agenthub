@@ -1,0 +1,12 @@
+// Production-only actions must fail closed if a future fixture tries to invoke one.
+function unavailable(): never {
+  throw new Error('演示环境无法访问本地服务')
+}
+export const deployConversationArtifact = unavailable
+export const fetchArtifact = unavailable
+export const artifactPreviewPath = unavailable
+export const attachmentDownloadUrl = unavailable
+
+// Use CodeBlock's plain text fallback instead of downloading grammar bundles.
+export const normalizeLang = () => 'text'
+export const highlightToHtml = async () => null

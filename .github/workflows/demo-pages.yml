@@ -1,0 +1,58 @@
+name: Publish AgentHub demo
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'demo/**'
+      - 'src/components/**'
+      - 'src/app/globals.css'
+      - 'src/lib/**'
+      - 'src/stores/**'
+      - 'src/shared/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'apps/mobile/package.json'
+      - 'scripts/test-demo.mjs'
+      - '.github/workflows/demo-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm install --global pnpm@10.29.3 --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm demo:build
+      - run: pnpm demo:test
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: out/demo
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v4

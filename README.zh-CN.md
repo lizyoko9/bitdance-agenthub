@@ -13,6 +13,12 @@
   <a href="./README.md">English</a> · <b>简体中文</b>
 </p>
 
+<p align="center">
+  <a href="https://lizyoko9.github.io/bitdance-agenthub/"><b>在线体验</b></a> &nbsp; · &nbsp; <a href="https://github.com/lizyoko9/bitdance-agenthub/releases/tag/desktop-5332892"><b>下载桌面版</b></a> &nbsp; · &nbsp; <a href="./demo/README.md"><b>使用文档</b></a>
+</p>
+
+在线体验提供三个可操作的模拟案例，无需密钥。macOS Apple Silicon 桌面预览版在本地运行，使用你自己的模型和文件。
+
 AgentHub 是一个 local-first 的多 Agent 协作工作空间，把 AI 协作做成 IM 群聊式的体验。
 
 它不把每次 agent 运行当成一段孤立的终端记录，而是围绕「会话」来组织工作：Agent 是联系人，会话是工作空间，文件与产物是共享上下文，Orchestrator 还能把一项工作拆给多个 Agent 并行完成。

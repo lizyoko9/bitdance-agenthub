@@ -5,6 +5,9 @@
   "private": true,
   "main": "dist-electron/main.js",
   "scripts": {
+    "demo:build": "pnpm --dir apps/mobile exec vite build ../../demo",
+    "demo:preview": "pnpm --dir apps/mobile exec vite preview ../../demo --host 127.0.0.1",
+    "demo:test": "node scripts/test-demo.mjs",
     "sqlite:ensure:node": "node scripts/ensure-node-sqlite.mjs",
     "sqlite:ensure:electron": "node scripts/ensure-electron-sqlite.mjs",
     "dev": "pnpm sqlite:ensure:node && node node_modules/next/dist/bin/next dev",
