@@ -44,6 +44,7 @@ async function serveBuild() {
 
 async function verify(page, base) {
   const errors = []
+  const networkTimeout = process.env.DEMO_URL ? 85_000 : 10_000
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => {
     if (message.type() === 'error') errors.push(message.text())
@@ -62,12 +63,18 @@ async function verify(page, base) {
       errors.push('Unexpected ' + request.resourceType() + ' request ' + request.method() + ' ' + url.pathname)
       return route.abort()
     }
-    const response = await route.fetch({ maxRedirects: 0 })
-    if (!response.ok()) errors.push(response.status() + ' ' + url.pathname)
-    await route.fulfill({ response })
+    try {
+      const response = await route.fetch({ maxRedirects: 0, timeout: networkTimeout })
+      if (!response.ok()) errors.push(response.status() + ' ' + url.pathname)
+      await route.fulfill({ response })
+    } catch (error) {
+      errors.push(url.pathname + ' ' + error.message)
+      await route.abort().catch(() => {}) // Navigation may already have failed.
+    }
   })
 
   page.setDefaultTimeout(10_000)
+  page.setDefaultNavigationTimeout(networkTimeout + 5_000)
   const byId = id => page.getByTestId(id)
   const button = name => page.getByRole('button', { name, exact: true })
   const session = byId('demo-session')
@@ -170,6 +177,8 @@ async function verify(page, base) {
   await click('show-result')
   await expect(page.getByRole('region', { name: '应用预览' })).toBeVisible()
   await noOverflow()
+  // Chrome can still be fetching the tab icon after the last UI assertion.
+  await page.context().unrouteAll({ behavior: 'wait' })
   assert.deepEqual(errors, [])
 }
 
