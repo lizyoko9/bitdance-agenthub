@@ -7,6 +7,7 @@ import { AgentAvatar } from '@/components/agent-avatar'
 import { AgentInfoPopover } from '@/components/agent-info-popover'
 import { DispatchPlanCard } from '@/components/dispatch-plan-card'
 import { EditMessageInput } from '@/components/edit-message-input'
+import { MessageBubble, MessageHeader } from '@/components/message-bubble'
 import { PartList } from '@/components/message-parts'
 import { QuotedMessage } from '@/components/quoted-message'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
@@ -198,8 +199,7 @@ function MessageItemImpl({
       )}
 
       <div className={cn('flex max-w-[80%] min-w-0 flex-1 flex-col gap-1', isUser && 'items-end')}>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="font-medium">{name}</span>
+        <MessageHeader name={name}>
           <span>{formatTime(message.createdAt)}</span>
           {isBookmarked && (
             <span className="text-amber-500" title="已收藏（导航书签）">
@@ -224,16 +224,14 @@ function MessageItemImpl({
               tok
             </span>
           )}
-        </div>
+        </MessageHeader>
 
-        <div
+        <MessageBubble
+          isUser={isUser}
+          status={message.status}
           data-selection-target="message"
           data-selection-label={isUser ? '我的消息' : `${name} 的消息`}
           className={cn(
-            'min-w-0 rounded-lg border bg-card px-3 py-2',
-            isUser && 'bg-primary/5 border-primary/20',
-            message.status === 'error' && 'border-red-300 bg-red-50/40 dark:border-red-900/50 dark:bg-red-950/20',
-            message.status === 'aborted' && 'border-zinc-300 bg-zinc-50/60 dark:border-zinc-700 dark:bg-zinc-900/40',
             editing && 'w-full max-w-xl',
             isHighlighted && 'message-glow',
           )}
@@ -285,7 +283,7 @@ function MessageItemImpl({
               )}
             </>
           )}
-        </div>
+        </MessageBubble>
 
         {/* 操作工具栏 — 永远渲染占位，仅 hover 时可见。
             放在 bubble 外避免历史/最新消息按钮数量不同导致 meta 行宽度抖动；

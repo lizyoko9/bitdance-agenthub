@@ -21,6 +21,8 @@ const config = {
     outDir: here('../out/demo'),
     emptyOutDir: true,
     modulePreload: false,
+    // Keep the React runtime cacheable across changes to shared UI components.
+    rollupOptions: { output: { manualChunks: { react: ['react', 'react-dom/client'] } } },
   },
   plugins: [{
     name: 'demo-browser-boundary',

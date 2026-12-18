@@ -1,16 +1,21 @@
 import { createRoot } from 'react-dom/client'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowRight, ArrowUpRight, BookOpen, Bug, ChartNoAxesCombined, Check, ChevronRight, Circle,
-  CircleCheck, CodeXml, Download, Eye, FileChartColumn, FileDiff, Files, GitBranch, Laptop,
-  LoaderCircle, MessageSquare, Network, PencilLine, Play, RotateCcw, Star, X,
+  ArrowRight, ArrowUpRight, BookOpen, Bug, ChartNoAxesCombined, Check, ChevronRight,
+  CodeXml, Download, Eye, FileChartColumn, FileDiff, Files, GitBranch, Laptop,
+  LoaderCircle, MessageSquare, PencilLine, Play, RotateCcw, X,
 } from 'lucide-react'
 
 import { AgentAvatar } from '@/components/agent-avatar'
+import { DispatchPlanCard } from '@/components/dispatch-plan-card'
+import { MessageBubble, MessageHeader } from '@/components/message-bubble'
 import { PartList } from '@/components/message-parts'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { projectExecutions, setExecutionOpen } from '@/lib/execution-fold'
+import { subscribeUiCommand } from '@/lib/ui-command-events'
 import { useAppStore, useMessagesForConversation } from '@/stores/app-store'
 import { agents, conversationId, coordinator, planFor, playback, scenarios, type Scenario, type Stage } from './playback'
+import { revisePlan, startDemo } from './plan'
 import { Results } from './results'
 import { summary } from './sales'
 import './style.css'
@@ -61,7 +66,7 @@ function App() {
           <div className="side-download">
             <strong>在本地运行 AgentHub</strong>
             <p>连接模型，操作自己的项目和文件。</p>
-            <a className="demo-button primary" href={download} target="_blank" rel="noreferrer">
+            <a className={buttonVariants({ className: 'w-full' })} href={download} target="_blank" rel="noreferrer">
               <Download size={15} />下载桌面版
             </a>
             <small>macOS · Apple Silicon 预览版</small>
@@ -75,17 +80,15 @@ function App() {
 
 function Avatar({ id }: { id: string }) {
   const agent = agents[id]
-  return <span className="demo-avatar" style={{ backgroundColor: agent.color }} title={agent.name}>
-    <AgentAvatar agent={{ id, name: agent.name }} className="bg-transparent!" />
-  </span>
+  return <div className="demo-avatar" title={agent.name}><AgentAvatar agent={agent} /></div>
 }
 
 function ChatRow({ id, children }: { id: string; children: ReactNode }) {
   return <div className="chat-row">
     <Avatar id={id} />
     <div className="chat-copy">
-      <strong>{agents[id].name}</strong>
-      {children}
+      <MessageHeader name={agents[id].name} />
+      <MessageBubble>{children}</MessageBubble>
     </div>
   </div>
 }
@@ -109,21 +112,40 @@ function Session({ scenario, restart }: { scenario: Scenario; restart: () => voi
   const [phase, setPhase] = useState<Stage | 'retest'>('plan')
   const stage = phase === 'retest' ? 'running' : phase
   const [revised, setRevised] = useState(false)
-  const [revising, setRevising] = useState(false)
+  const [editing, setEditing] = useState<string | null>(null)
   const [showResult, setShowResult] = useState(false)
   const thread = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
   const plan = planFor(scenario, revised)
   const team = [...new Set([coordinator, ...plan.map(step => step.agentId)])]
   const dispatch = useAppStore(state => state.dispatchesByRunId[coordinator])
+  const cancelled = dispatch?.reviewStatus === 'rejected'
+  const revising = editing && dispatch?.pendingPlanId === editing
+  const paused = stage === 'review' || stage === 'declined'
   const tail = useAppStore(state => state.messageIdsByConv[conversationId]?.at(-1))
   const lastMessage = useAppStore(state => tail ? state.messages[tail] : null)
   const next = cases[(cases.indexOf(scenario) + 1) % cases.length]
 
   useLayoutEffect(() => {
-    useAppStore.setState(useAppStore.getInitialState(), true)
-    useAppStore.getState().setActiveConversation(conversationId)
-  }, [])
+    startDemo(scenario)
+    const unsubscribe = subscribeUiCommand(command => {
+      if (typeof command !== 'string' && command.type === 'revise-plan' && command.conversationId === conversationId) {
+        setEditing(command.planId)
+      }
+    })
+    const stop = useAppStore.subscribe((state, previous) => {
+      const before = previous.dispatchesByRunId[coordinator]
+      const after = state.dispatchesByRunId[coordinator]
+      if (before?.reviewStatus === 'pending' && after?.reviewStatus === 'approved') {
+        follow.current = true
+        setPhase('running')
+      }
+    })
+    return () => {
+      unsubscribe()
+      stop()
+    }
+  }, [scenario])
 
   useEffect(() => {
     if (phase !== 'running' && phase !== 'retest') return
@@ -139,12 +161,6 @@ function Session({ scenario, restart }: { scenario: Scenario; restart: () => voi
     const node = thread.current
     if (node && follow.current && stage !== 'plan') node.scrollTop = node.scrollHeight
   }, [lastMessage, stage, showResult])
-
-  function begin(retest = false) {
-    follow.current = true
-    setShowResult(false)
-    setPhase(retest ? 'retest' : 'running')
-  }
 
   return <main className="demo-session" data-testid="demo-session" data-stage={stage} data-result={showResult}>
     <header className="demo-top">
@@ -172,45 +188,20 @@ function Session({ scenario, restart }: { scenario: Scenario; restart: () => voi
           const el = event.currentTarget
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
         }} onClickCapture={event => {
-          if ((event.target as HTMLElement).closest('[data-testid="execution-toggle"]')) follow.current = false
+          if ((event.target as Element).closest('summary, [data-testid="execution-toggle"]')) follow.current = false
         }}>
-          <div className="user-brief">{info.prompt}</div>
+          <MessageBubble isUser className="user-brief">
+            <PartList conversationId={conversationId} parts={[{ type: 'text', content: info.prompt }]} />
+          </MessageBubble>
           <ChatRow id={coordinator}>
-            <p>{revised ? '已把收藏加入计划。前后端会同时更新，测试工程师将核对收藏、筛选和练习进度。' : info.response}</p>
-            <div className="demo-plan">
-              <div className="plan-label"><Network size={17} />协作计划
-                <span>{stage === 'plan' ? '待确认' : stage === 'done' ? '已完成' : stage === 'review' ? '待审批' : stage === 'declined' ? '已暂停' : '执行中'}</span>
-              </div>
-              <ol>
-                {plan.map(step => {
-                  const status = dispatch?.taskStatus[step.id]
-                  return <li key={step.id}>
-                    <Avatar id={step.agentId} />
-                    <div><strong>{agents[step.agentId].name}</strong><p>{step.task}</p></div>
-                    {status === 'running' ? <LoaderCircle className="animate-spin" aria-label="执行中" />
-                      : status === 'complete' ? <CircleCheck className="checked" aria-label="已完成" />
-                      : <Circle aria-label="待执行" />}
-                  </li>
-                })}
-              </ol>
-              {stage === 'plan' && <div className="choice">
-                {revising ? <>
-                  <p>选择一条修改意见</p>
-                  <button type="button" data-testid="use-revision" className="revision" onClick={() => {
-                    setRevised(!revised)
-                    setRevising(false)
-                  }}><Star size={15} />{revised ? '取消收藏功能，保留基础题库' : '增加收藏功能，可以只看收藏的题目'}<ChevronRight size={16} /></button>
-                  <button type="button" className="quiet" onClick={() => setRevising(false)}>返回原计划</button>
-                </> : <>
-                  {scenario === 'practice' && <button type="button" className="demo-button" data-testid="revise" onClick={() => setRevising(true)}>
-                    <PencilLine size={15} />修改计划
-                  </button>}
-                  <button type="button" className="demo-button primary" data-testid="start" onClick={() => begin()}>
-                    <Play size={14} fill="currentColor" />执行计划
-                  </button>
-                </>}
-              </div>}
-            </div>
+            <PartList agentMessage conversationId={conversationId}
+              parts={[{ type: 'text', content: revised ? info.updated : info.response }]} />
+            {dispatch && <div className="mt-3" data-testid="demo-plan">
+              <DispatchPlanCard conversationId={conversationId} dispatch={paused ? {
+                ...dispatch,
+                taskReasons: { retest: stage === 'review' ? '等待你批准修改' : '修改已拒绝，复测已暂停' },
+              } : dispatch} />
+            </div>}
           </ChatRow>
           <Transcript />
           {stage === 'review' && <div className="review-box">
@@ -220,24 +211,45 @@ function Session({ scenario, restart }: { scenario: Scenario; restart: () => voi
           {stage === 'declined' && <p className="demo-hint">已拒绝。计算规则未修改，仍可重新审核。</p>}
         </div>
         <footer className="chat-footer">
-          {stage === 'plan' && <div className="footer-note"><Eye size={16} />预设案例演示，不调用模型或执行本地命令</div>}
+          {cancelled && <Button type="button" variant="outline" onClick={restart}>
+            <RotateCcw size={15} />重新查看计划
+          </Button>}
+          {revising && <div className="choice">
+            <div><PencilLine size={14} />修改计划<button type="button" className="quiet" onClick={() => setEditing(null)}>取消</button></div>
+            <button type="button" data-testid="use-revision" className="revision" autoFocus onClick={() => {
+              revisePlan(editing, scenario, !revised)
+              setRevised(!revised)
+              setEditing(null)
+            }}>{revised ? '恢复原计划' : info.revision}<ChevronRight size={16} /></button>
+          </div>}
+          {stage === 'plan' && !cancelled && !revising && <div className="footer-note"><Eye size={16} />预设案例演示，不调用模型或执行本地命令</div>}
           {stage === 'running' && <div role="status" className="footer-note"><LoaderCircle className="animate-spin" size={16} />正在回放协作过程</div>}
           {stage === 'review' && <>
-            <button type="button" data-testid="decline" className="demo-button" onClick={() => setPhase('declined')}><X size={15} />拒绝</button>
-            <button type="button" data-testid="approve" className="demo-button primary" onClick={() => begin(true)}><Check size={15} />批准并复测</button>
+            <Button type="button" data-testid="decline" variant="outline" onClick={() => setPhase('declined')}><X size={15} />拒绝</Button>
+            <Button type="button" data-testid="approve" onClick={() => {
+              follow.current = true
+              setPhase('retest')
+            }}><Check size={15} />批准并复测</Button>
           </>}
-          {stage === 'declined' && <button type="button" className="demo-button" onClick={() => setPhase('review')}>重新审核</button>}
+          {stage === 'declined' && <Button type="button" variant="outline" onClick={() => setPhase('review')}>重新审核</Button>}
           {stage === 'done' && <>
-            <button type="button" className="demo-button primary mobile-only" onClick={() => setShowResult(true)}><Files size={15} />查看结果</button>
-            <a className="demo-button" href={'#' + next}>{scenarios[next].label}<ArrowRight size={15} /></a>
+            <Button type="button" className="mobile-only" onClick={() => setShowResult(true)}><Files size={15} />查看结果</Button>
+            <a className={buttonVariants({ variant: 'outline' })} href={'#' + next}>{scenarios[next].label}<ArrowRight size={15} /></a>
           </>}
         </footer>
       </section>
       <section className="demo-output" aria-label={info.result}>
         <header><PreviewIcon size={17} /><strong>{info.result}</strong>
-          <span>{stage === 'done' ? '已交付' : scenario === 'practice' ? '效果示例' : scenario === 'repair' ? '示例项目' : '示例数据'}</span>
+          <span>{cancelled ? '已取消' : stage === 'done' ? '已交付' : scenario === 'practice' ? '效果示例' : scenario === 'repair' ? '示例项目' : '示例数据'}</span>
         </header>
-        <div className="result-inset"><Results scenario={scenario} stage={stage} revised={revised} /></div>
+        <div className="result-inset">
+          {cancelled ? <div className="result-card" role="status">
+            <p>计划已取消，没有执行任何任务。</p>
+            <Button type="button" variant="outline" className="mt-3 mobile-only" onClick={restart}>
+              <RotateCcw />重新查看计划
+            </Button>
+          </div> : <Results scenario={scenario} stage={stage} revised={revised} />}
+        </div>
       </section>
     </div>
   </main>

@@ -35,6 +35,9 @@ export function DispatchPlanCard({ conversationId, dispatch }: DispatchPlanCardP
   return <DispatchPlanReadOnlyCard dispatch={dispatch} />
 }
 
+// The chat can be narrow even on a wide screen when the artifact panel is open.
+const reviewButton = 'h-9 px-2 sm:h-8 @max-[250px]/plan:gap-0.5 @max-[250px]/plan:px-1 @max-[250px]/plan:text-xs'
+
 function DispatchPlanReviewCard({
   conversationId,
   dispatch,
@@ -74,7 +77,7 @@ function DispatchPlanReviewCard({
   return (
     <Card className="min-w-0 bg-amber-50/50 py-0 ring-amber-300/70 dark:bg-amber-950/15 dark:ring-amber-900/50">
       <div className="space-y-3 p-3">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="@container/plan flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-2 text-sm font-medium">
             <Network className="size-4 text-amber-600" />
             计划待确认 · {dispatch.plan.length} 项
@@ -86,7 +89,7 @@ function DispatchPlanReviewCard({
               variant="ghost"
               onClick={() => void handleReject()}
               disabled={!!busy}
-              className="h-9 px-2 text-rose-600 hover:bg-rose-50 hover:text-rose-700 sm:h-8 dark:hover:bg-rose-950/30"
+              className={cn(reviewButton, 'text-rose-600 hover:bg-rose-50 hover:text-rose-700 dark:hover:bg-rose-950/30')}
             >
               {busy === 'reject' ? (
                 <Loader2 className="size-3.5 animate-spin" />
@@ -101,7 +104,7 @@ function DispatchPlanReviewCard({
               variant="outline"
               onClick={() => emitUiCommand({ type: 'revise-plan', conversationId, planId: pendingPlanId })}
               disabled={!!busy}
-              className="h-9 px-2 sm:h-8"
+              className={reviewButton}
             >
               <PencilLine aria-hidden="true" className="size-3.5" />
               修改计划
@@ -111,7 +114,7 @@ function DispatchPlanReviewCard({
               size="sm"
               onClick={() => void handleApprove()}
               disabled={!!busy}
-              className="h-9 px-2 sm:h-8"
+              className={reviewButton}
             >
               {busy === 'approve' ? (
                 <Loader2 className="size-3.5 animate-spin" />

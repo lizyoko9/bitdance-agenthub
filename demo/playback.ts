@@ -4,13 +4,13 @@ export type Scenario = 'practice' | 'repair' | 'sales'
 export type Stage = 'plan' | 'running' | 'review' | 'declined' | 'done'
 export const conversationId = 'demo'
 export const coordinator = 'coordinator'
-export const agents: Record<string, { name: string; color: string }> = {
-  coordinator: { name: '协作助手', color: '#5b58dd' },
-  frontend: { name: '前端工程师', color: '#008b86' },
-  backend: { name: '后端工程师', color: '#3d69d6' },
-  tester: { name: '测试工程师', color: '#a056bd' },
-  analyst: { name: '数据分析师', color: '#0a8294' },
-  writer: { name: '报告编辑', color: '#cb6721' },
+export const agents: Record<string, { id: string; name: string }> = {
+  coordinator: { id: coordinator, name: '协作助手' },
+  frontend: { id: 'frontend', name: '前端工程师' },
+  backend: { id: 'backend', name: '后端工程师' },
+  tester: { id: 'tester', name: '测试工程师' },
+  analyst: { id: 'analyst', name: '数据分析师' },
+  writer: { id: 'writer', name: '报告编辑' },
 }
 
 export const scenarios = {
@@ -18,38 +18,52 @@ export const scenarios = {
     label: '开发练习平台', title: '算法练习平台', caption: '多 Agent 协作',
     prompt: '帮我做一个刷题平台，支持按难度筛选和记录练习进度。',
     response: '我会让前后端同时搭建题库和练习界面，再交给测试工程师核对进度。你可以先调整计划。',
+    revision: '增加收藏功能，可以只看收藏的题目',
+    updated: '已把收藏加入计划。前后端会同时更新，测试工程师将核对收藏、筛选和练习进度。',
     result: '应用预览',
   },
   repair: {
     label: '修复运费计算', title: '购物车满额免邮', caption: '排查与审批',
     prompt: '订单满 100 元应该免邮，为什么刚好 100 元还收了 8 元？修复前让我先看一下改动。',
     response: '我会先复现这笔订单，定位出错的条件。等你确认修改后，再用临界金额复测。',
+    revision: '再用一笔 50 元订单验证低金额运费',
+    updated: '已加上 50 元订单。确认修改后，我会检查这笔订单和免邮门槛附近的三笔订单。',
     result: '变更对比',
   },
   sales: {
     label: '生成销售报告', title: '渠道销售分析', caption: '数据与交付',
     prompt: '请汇总三个渠道的销售数据，核对总额，生成一份我能下载的报告。',
     response: '我会按渠道汇总原始明细，把结论写进报告，再独立核对报告与明细的合计。',
+    revision: '在报告中附上客单价的计算过程',
+    updated: '已把客单价的计算过程加入报告，并安排测试工程师复核。',
     result: '数据报告',
   },
 } as const
 
 export function planFor(scenario: Scenario, revised: boolean): DispatchPlanItem[] {
-  const task = (agentId: string, task: string, ...dependsOn: string[]) => ({ id: agentId, agentId, task, dependsOn })
+  function task(agentId: string, task: string, check: string, ...dependsOn: string[]): DispatchPlanItem {
+    return { id: agentId, agentId, task, dependsOn, acceptanceCriteria: [check] }
+  }
   if (scenario === 'practice') return [
-    task('frontend', revised ? '增加收藏星标和「只看收藏」筛选' : '设计题目列表、难度筛选和进度环'),
-    task('backend', revised ? '保存练习进度和收藏记录' : '提供题库数据，记录每道题的完成状态'),
-    task('tester', revised ? '检查收藏、筛选和练习进度' : '验证难度筛选与进度更新', 'frontend', 'backend'),
+    task('frontend', revised ? '增加收藏星标和「只看收藏」筛选' : '设计题目列表、难度筛选和进度环',
+      revised ? '只看收藏时，取消星标会移除对应题目。' : '切换难度时，已完成的题目和总进度保持不变。'),
+    task('backend', revised ? '保存练习进度和收藏记录' : '提供题库数据，记录每道题的完成状态',
+      revised ? '收藏状态和完成状态可独立切换。' : '题库包含 8 道题，初始已完成 3 道。'),
+    task('tester', revised ? '检查收藏、筛选和练习进度' : '验证难度筛选与进度更新',
+      '勾选一道未完成的题后，完成数和进度环同步更新。', 'frontend', 'backend'),
   ]
   if (scenario === 'repair') return [
-    task('tester', '用 100 元订单复现多收运费的问题'),
-    task('backend', '定位免邮条件，提交最小改动供审批', 'tester'),
-    { ...task('tester', '批准后复测门槛上下的三笔订单', 'backend'), id: 'retest' },
+    task('tester', '用 100 元订单复现多收运费的问题', '确认原运费为 8 元，预期为 0 元。'),
+    task('backend', '定位免邮条件，提交最小改动供审批', '只调整免邮门槛，在用户批准前保留原规则。', 'tester'),
+    { ...task('tester', revised ? '复测门槛附近和 50 元订单的运费' : '批准后复测门槛上下的三笔订单',
+      '低于 100 元收取 8 元，达到或超过 100 元免邮。', 'backend'), id: 'retest' },
   ]
   return [
-    task('analyst', '读取渠道明细，汇总销售额'),
-    task('writer', '整理渠道表现，生成 Markdown 报告', 'analyst'),
-    task('tester', '把报告数字与明细重新核对', 'writer'),
+    task('analyst', '读取渠道明细，汇总销售额', '按官网、小程序和线下门店分别汇总销售额及订单量。'),
+    task('writer', revised ? '生成 Markdown 报告，附上客单价计算过程' : '整理渠道表现，生成 Markdown 报告',
+      '列出三个渠道的销售额、订单量和销售占比。', 'analyst'),
+    task('tester', '把报告数字与明细重新核对', revised ? '将销售总额除以总订单量，核对报告中的公式与结果。'
+      : '各渠道销售额、订单量之和应分别等于报告中的总额和总订单量。', 'writer'),
   ]
 }
 
@@ -113,14 +127,14 @@ export function playback(scenario: Scenario, revised: boolean, retest: boolean, 
     conclusion = '复现了多收的 8 元。把条件从 `> 100` 改成 `>= 100` 即可，等你确认后再复测。'
   } else if (scenario === 'repair') {
     at = work(80, 2, '保留门槛以下的运费，同时覆盖等于和高于门槛的订单。', [
-      ['node --test shipping.test.js', 'PASS 99.99 → 8\nPASS 100.00 → 0\nPASS 100.01 → 0'],
+      ['node --test shipping.test.js', (revised ? 'PASS 50.00 → 8\n' : '') + 'PASS 99.99 → 8\nPASS 100.00 → 0\nPASS 100.01 → 0'],
     ])
-    conclusion = '三笔订单复测通过。现在满 100 元免邮，99.99 元仍收 8 元运费。'
+    conclusion = revised ? '四笔订单复测通过。50 元订单仍收 8 元运费，满 100 元免邮。' : '三笔订单复测通过。现在满 100 元免邮，99.99 元仍收 8 元运费。'
   } else {
     at = work(80, 0, '按渠道分组后从原始明细计算合计。', [['node summarize.js sales.csv', summary]])
-    at = work(at, 1, '把汇总和渠道分布写入可下载的文件。', [['node report.js', 'sales-report.md generated']])
+    at = work(at, 1, '把汇总和渠道分布写入可下载的文件。', [['node report.js', revised ? 'sales-report.md generated with calculation' : 'sales-report.md generated']])
     at = work(at, 2, '按明细重新求和，与报告的汇总字段逐一比较。', [['node verify.js', 'PASS · sales.csv = sales-report.md']])
-    conclusion = summary + ' 报告已核对，可以下载 Markdown 文件。'
+    conclusion = summary + (revised ? ' 客单价计算过程已附在报告中，可以下载核对。' : ' 报告已核对，可以下载 Markdown 文件。')
   }
   const messageId = review ? 'finding' : 'delivery'
   emit(at, { type: 'message.start', messageId, agentId: coordinator, runId: coordinator })

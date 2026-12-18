@@ -102,8 +102,6 @@
 .sales-bar strong + span { text-align: right; width: 65px; color: #63708a; }
 .sales-bar > div:last-child { margin-top: 7px; background: #eff2fa; height: 8px; border-radius: 4px; }
 .sales-bar > div:last-child span { display: block; height: 100%; border-radius: inherit; background: #168879; }
-.report-download { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 10px; margin-top: 24px; color: #fff; background: var(--brand); border-radius: 8px; font-weight: 550; }
-.report-download:hover { background: #2e4ed1; }
 @container (max-width: 335px) {
   .result-controls button { font-size: 12px; padding: 7px; }
   .result-controls { gap: 2px; }

@@ -10,10 +10,12 @@ export const orders = channels.reduce((sum, row) => sum + row.orders, 0)
 export const share = (amount: number) => amount / sales * 100 + '%'
 export const summary = `6 月销售额 ${money(sales)}，共 ${orders} 单，客单价 ${money(sales / orders)}。`
 
-export const report = [
+export const calculation = `客单价 = 销售总额 ÷ 订单量 = ${money(sales)} ÷ ${orders} = ${money(sales / orders)}`
+export const report = (revised: boolean) => [
   '# 6 月渠道销售报告',
   '',
   summary,
+  ...(revised ? ['', calculation] : []),
   '',
   '| 渠道 | 销售额 | 订单量 | 销售占比 |',
   '| --- | ---: | ---: | ---: |',

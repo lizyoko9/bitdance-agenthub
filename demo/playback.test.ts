@@ -1,6 +1,8 @@
 import { beforeEach, expect, it } from 'vitest'
 
 import { useAppStore } from '@/stores/app-store'
+import { approvePendingDispatchPlan, rejectPendingDispatchPlan } from './offline'
+import { revisePlan, startDemo } from './plan'
 import { conversationId, coordinator, playback, type Scenario } from './playback'
 
 beforeEach(() => {
@@ -42,4 +44,31 @@ it('uses the supplied sales summary in both the recorded output and the delivere
   expect(JSON.stringify(messages[0].parts)).toContain('3 个渠道')
   expect(JSON.stringify(messages.at(-1)?.parts)).toContain('3 个渠道')
   expect(Object.values(runs).every(run => run.status === 'complete')).toBe(true)
+})
+
+it('limits simulated decisions to the current conversation and revision', async () => {
+  startDemo('sales')
+  const current = () => useAppStore.getState().dispatchesByRunId[coordinator]
+  const original = current().pendingPlanId!
+  await expect(approvePendingDispatchPlan('another', original)).rejects.toThrow('已失效')
+  revisePlan(original, 'sales', true)
+  const revised = current().pendingPlanId!
+  await expect(approvePendingDispatchPlan(conversationId, original)).rejects.toThrow('已失效')
+  expect(current().plan[1].task).toContain('客单价计算过程')
+  await rejectPendingDispatchPlan(conversationId, revised)
+  expect(current().reviewStatus).toBe('rejected')
+  await expect(approvePendingDispatchPlan(conversationId, revised)).rejects.toThrow('已失效')
+  startDemo('sales')
+  await expect(rejectPendingDispatchPlan(conversationId, original)).rejects.toThrow('已失效')
+  await approvePendingDispatchPlan(conversationId, current().pendingPlanId!)
+  expect(current().reviewStatus).toBe('approved')
+})
+
+it('adds the extra order to the revised repair only after approval', () => {
+  const first = replay('repair', false, true)
+  expect(first.dispatch.taskStatus.retest).toBe('pending')
+  expect(JSON.stringify(first.messages)).not.toContain('PASS 50.00')
+  const final = replay('repair', true, true)
+  expect(JSON.stringify(final.messages)).toContain('PASS 50.00 → 8')
+  expect(final.dispatch.taskStatus.retest).toBe('complete')
 })

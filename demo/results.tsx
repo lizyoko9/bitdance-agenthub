@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { Check, CircleCheck, CodeXml, Download, FileCode2, FileSpreadsheet, Star, Truck } from 'lucide-react'
 
+import { buttonVariants } from '@/components/ui/button'
 import type { Scenario, Stage } from './playback'
-import { channels, money, orders, report, sales, share } from './sales'
+import { calculation, channels, money, orders, report, sales, share } from './sales'
 import './results.css'
 
 const exercises = [
@@ -69,13 +70,13 @@ function Practice({ revised }: { revised: boolean }) {
   </>
 }
 
-const amounts = [99.99, 100, 100.01]
 function shipping(amount: number, fixed: boolean) {
   const free = fixed ? amount >= 100 : amount > 100
   return free ? 0 : 8
 }
 
-function Repair({ stage }: { stage: Stage }) {
+function Repair({ stage, revised }: { stage: Stage; revised: boolean }) {
+  const amounts = revised ? [50, 99.99, 100, 100.01] : [99.99, 100, 100.01]
   const [amount, setAmount] = useState(100)
   const fixed = stage === 'done'
   const fee = shipping(amount, fixed)
@@ -108,7 +109,7 @@ function Repair({ stage }: { stage: Stage }) {
   </>
 }
 
-function Sales({ stage }: { stage: Stage }) {
+function Sales({ stage, revised }: { stage: Stage; revised: boolean }) {
   const [source, showSource] = useState(false)
   const ready = stage === 'done'
   return <>
@@ -121,6 +122,7 @@ function Sales({ stage }: { stage: Stage }) {
       <div className="sales-total"><p>销售总额</p><strong>{money(sales)}</strong>
         <p>{orders} 单 · 客单价 {money(sales / orders)}</p>
       </div>
+      {revised && <p className="result-note">{calculation}</p>}
       <h2>渠道占比</h2>
       {channels.map(row => <div className="sales-bar" key={row.name}>
         <div>{row.name}<strong>{money(row.amount)}</strong><span>{share(row.amount)}</span></div>
@@ -134,7 +136,7 @@ function Sales({ stage }: { stage: Stage }) {
         </tr>)}</tbody>
       </table>
     </>}
-    {ready ? <a className="report-download" href={'data:text/markdown;charset=utf-8,' + encodeURIComponent(report)}
+    {ready ? <a className={buttonVariants({ className: 'mt-6 w-full' })} href={'data:text/markdown;charset=utf-8,' + encodeURIComponent(report(revised))}
       download="sales-report.md"><Download size={16} />下载报告</a>
       : <p className="result-note">执行计划后可查看渠道占比，下载核对后的 Markdown 报告。</p>}
   </>
@@ -143,7 +145,7 @@ function Sales({ stage }: { stage: Stage }) {
 export function Results({ scenario, stage, revised }: { scenario: Scenario; stage: Stage; revised: boolean }) {
   return <div className="result-card">
     {scenario === 'practice' && <Practice revised={revised} />}
-    {scenario === 'repair' && <Repair stage={stage} />}
-    {scenario === 'sales' && <Sales stage={stage} />}
+    {scenario === 'repair' && <Repair key={String(revised)} stage={stage} revised={revised} />}
+    {scenario === 'sales' && <Sales stage={stage} revised={revised} />}
   </div>
 }
